@@ -306,7 +306,7 @@ Item {
     // ---- join/fetch state: we hold this Q&A's secret+topic (joined) but its state
     // hasn't arrived yet (no session.create folded in). Show a "fetching" indicator
     // instead of the generic empty state, so a join doesn't look like it did nothing.
-    readonly property bool awaitingState: root.secret.length === 64 && !root.hasSession
+    readonly property bool awaitingState: root.secret.length === 64 && !root.hasSession && root.st.currentFresh !== true
     property bool awaitTimedOut: false
     onAwaitingStateChanged: { root.awaitTimedOut = false; if (root.awaitingState) awaitTimer.restart(); else awaitTimer.stop(); }
     Timer { id: awaitTimer; interval: 25000; onTriggered: root.awaitTimedOut = true }

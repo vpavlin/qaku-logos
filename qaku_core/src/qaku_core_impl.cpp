@@ -877,6 +877,7 @@ void QakuCoreImpl::publishState() {
     s["inviteLink"] = cur().inviteLink;
     s["myName"] = m_myName;
     s["currentId"] = m_current;
+    s["currentFresh"] = cur().fresh;   // the untouched default slot: nothing to fetch
     s["role"] = roleFor(cur().log, addrOf(cur()), roomIdOf(cur()));
     // Transport diagnostics: the content topic we publish/subscribe on, and the
     // autoshard the fleet routes it to. Mobile shows the SAME two for its session;
@@ -1297,7 +1298,7 @@ void QakuCoreImpl::bootstrapDelivery() {
             try {
                 m_nodeReady = true;
                 joinAllTransports();
-                setStatus("Connected - " + std::to_string(m_order.size()) + " session(s)");
+                setStatus("Connected");
                 // The room on screen asks right away; the others within 15 s, spread out. Our own
                 // events written while offline go out now, instead of waiting for a peer to ask.
                 if (cur().haveKey && !cur().fresh) catchupRound(cur());
