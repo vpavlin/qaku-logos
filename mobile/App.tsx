@@ -108,6 +108,7 @@ function AppInner() {
   const [copied, setCopied] = useState("");
   const [adminModal, setAdminModal] = useState(false);
   const [adminInput, setAdminInput] = useState("");
+  const [scheduleModal, setScheduleModal] = useState(false);
   const [pollModal, setPollModal] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
@@ -403,14 +404,14 @@ function AppInner() {
       {(sessions.myName || names[me]) ? null : <TouchableOpacity onPress={() => { setNameText(sessions.myName); setNameModal(true); }}><Text style={s.setNameHint}>Set a display name so people know who you are →</Text></TouchableOpacity>}
       {admin ? (
         <View style={s.adminBar}>
-          <TouchableOpacity style={[s.adminChip, !sessions.sessionOpen(openHash) && s.adminChipClosed]} onPress={() => sessions.setOpen(openHash!, !sessions.sessionOpen(openHash!)).catch(() => {})}>
-            <Text style={[s.adminChipT, !sessions.sessionOpen(openHash) && { color: C.danger }]}>{sessions.sessionOpen(openHash) ? "● Open — tap to close" : "○ Closed — tap to open"}</Text>
+          <TouchableOpacity style={[s.adminChip, !sessions.sessionOpen(openHash) && s.adminChipClosed]} onPress={() => setScheduleModal(true)}>
+            <Text style={[s.adminChipT, !sessions.sessionOpen(openHash) && { color: C.danger }]}>{phaseLabel(openHash, true)}</Text>
           </TouchableOpacity>
           <TouchableOpacity style={s.adminChip} onPress={() => { setAdminInput(""); setAdminModal(true); }}><Text style={s.adminChipT}>Admins ({sessions.adminsOf(openHash).length})</Text></TouchableOpacity>
           <TouchableOpacity style={s.adminChip} onPress={() => setPollModal(true)}><Text style={s.adminChipT}>+ Poll</Text></TouchableOpacity>
         </View>
-      ) : (!sessions.sessionOpen(openHash) ? <Text style={s.closedHint}>🔒 This Q&A is closed — new questions are disabled</Text> : null)}
-      {roomTab === "questions" && sessions.sessionOpen(openHash) ? (
+      ) : (!sessions.sessionOpen(openHash) ? <Text style={s.closedHint}>{phaseLabel(openHash, false)}</Text> : null)}
+      {roomTab === "questions" && (sessions.sessionOpen(openHash) || admin) ? (
         <View style={s.askRow}>
           <TextInput style={s.input} placeholder="Ask a question…" placeholderTextColor={C.muted} value={q} onChangeText={setQ} />
           <TouchableOpacity style={s.btnPrimary} onPress={() => { const v = q.trim(); if (v) sessions.ask(openHash, v).catch(() => {}); setQ(""); }}><Text style={s.btnPrimaryT}>Ask</Text></TouchableOpacity>
@@ -461,6 +462,7 @@ function AppInner() {
       {renderScanner(scanning, setScanning, onScanned)}
       {renderNameModal(nameModal, setNameModal, nameText, setNameText, saveName, sessions.myAddress, copy)}
       {renderAdminModal(adminModal, setAdminModal, openHash, adminInput, setAdminInput, copy)}
+      <ScheduleModal open={scheduleModal} onClose={() => setScheduleModal(false)} hash={openHash} />
       <PollModal open={pollModal} onClose={() => setPollModal(false)} hash={openHash} onCreated={() => setRoomTab("polls")} />
     </SafeAreaView>
   );
@@ -589,6 +591,67 @@ function renderAdminModal(open: boolean, setOpen: (v: boolean) => void, hash: st
           <TouchableOpacity style={s.btnPrimary} onPress={add}><Text style={s.btnPrimaryT}>Add</Text></TouchableOpacity>
         </View>
         <TouchableOpacity style={[s.btnGhost, { marginTop: 14 }]} onPress={() => setOpen(false)}><Text style={s.btnGhostT}>Done</Text></TouchableOpacity>
+      </View></View>
+    </Modal>
+  );
+}
+
+// When a room opens and closes (docs/adr/0002). Times are entered as local "YYYY-MM-DD HH:MM" or
+// just "HH:MM" (today); every phone works out open/closed from these and its own clock.
+const pad2 = (n: number) => String(n).padStart(2, "0");
+function fmtTime(ms: number, withDay = true): string {
+  if (!ms) return "";
+  const d = new Date(ms), t = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  const today = new Date().toDateString() === d.toDateString();
+  return withDay && !today ? `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${t}` : t;
+}
+function parseTime(s: string): number | null {
+  const v = s.trim(); if (!v) return 0;
+  const m = /^(?:(\d{4})-(\d{1,2})-(\d{1,2})\s+)?(\d{1,2}):(\d{2})$/.exec(v); if (!m) return null;
+  const now = new Date();
+  const d = m[1] ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : new Date(now.getFullYear(), now.getMonth(), now.getDate(), +m[4], +m[5]);
+  return isNaN(d.getTime()) || +m[4] > 23 || +m[5] > 59 ? null : d.getTime();
+}
+function phaseLabel(h: string, admin: boolean): string {
+  const p = sessions.phase(h), { opensAt, closesAt } = sessions.schedule(h);
+  const until = closesAt ? ` · until ${fmtTime(closesAt)}` : "";
+  if (p === "open") return admin ? `● Open${until}` : "";
+  if (p === "scheduled") return `◷ Opens at ${fmtTime(opensAt)}${admin ? "" : " — questions open then"}`;
+  if (p === "ended") return admin ? "◼ Ended" : "◼ This Q&A has ended";
+  return admin ? "○ Closed" : "🔒 Closed by the organiser — new questions are disabled";
+}
+function ScheduleModal({ open, onClose, hash }: { open: boolean; onClose: () => void; hash: string }) {
+  const [opens, setOpens] = useState("");
+  const [closes, setCloses] = useState("");
+  const [err, setErr] = useState("");
+  React.useEffect(() => { if (open) { const sc = sessions.schedule(hash); setOpens(fmtTime(sc.opensAt)); setCloses(fmtTime(sc.closesAt)); setErr(""); } }, [open, hash]);
+  const p = sessions.phase(hash);
+  const apply = (patch: any) => { sessions.configure(hash, patch).catch(() => {}); onClose(); };
+  const save = () => {
+    const o = parseTime(opens), c = parseTime(closes);
+    if (o === null || c === null) { setErr("Use HH:MM, or YYYY-MM-DD HH:MM for another day."); return; }
+    if (o && c && c <= o) { setErr("It has to close after it opens."); return; }
+    apply({ opensAt: o, closesAt: c });
+  };
+  return (
+    <Modal visible={open} transparent animationType="fade" onRequestClose={onClose}>
+      <View style={s.modalWrap}><View style={s.modalCard}>
+        <Text style={s.modalTitle}>Open and close</Text>
+        <Text style={s.modalHint}>{phaseLabel(hash, true)}. Set times and the Q&A opens and closes by itself; nobody needs to be online then.</Text>
+        <View style={{ flexDirection: "row", gap: 8, marginTop: 6 }}>
+          {p === "open"
+            ? <TouchableOpacity style={[s.btnGhost, { flex: 1, minHeight: 44 }]} onPress={() => apply({ enabled: false })}><Text style={s.btnGhostT}>Close now</Text></TouchableOpacity>
+            : <TouchableOpacity style={[s.btnPrimary, { flex: 1, minHeight: 44 }]} onPress={() => { const sc = sessions.schedule(hash); apply({ enabled: true, opensAt: 0, ...(sc.closesAt && sc.closesAt <= Date.now() ? { closesAt: 0 } : {}) }); }}><Text style={s.btnPrimaryT}>Open now</Text></TouchableOpacity>}
+        </View>
+        <Text style={[s.addrLabel, { marginTop: 14 }]}>Opens at</Text>
+        <TextInput style={[s.modalInput, { marginTop: 6 }]} placeholder="14:30 (empty = no start time)" placeholderTextColor={C.muted} value={opens} onChangeText={setOpens} />
+        <Text style={[s.addrLabel, { marginTop: 12 }]}>Closes at</Text>
+        <TextInput style={[s.modalInput, { marginTop: 6 }]} placeholder="15:15 (empty = stays open)" placeholderTextColor={C.muted} value={closes} onChangeText={setCloses} />
+        {err ? <Text style={s.error}>{err}</Text> : null}
+        <View style={{ flexDirection: "row", gap: 8, marginTop: 14 }}>
+          <TouchableOpacity style={[s.btnGhost, { flex: 1, minHeight: 44 }]} onPress={onClose}><Text style={s.btnGhostT}>Cancel</Text></TouchableOpacity>
+          <TouchableOpacity style={[s.btnPrimary, { flex: 1, minHeight: 44 }]} onPress={save}><Text style={s.btnPrimaryT}>Save times</Text></TouchableOpacity>
+        </View>
       </View></View>
     </Modal>
   );
