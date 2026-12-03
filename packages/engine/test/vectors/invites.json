@@ -527,7 +527,9 @@
     "title": "Invites",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "0x29e562f73488c8a2bb9dbc5700b361d54b9b0554",
    "admins": [

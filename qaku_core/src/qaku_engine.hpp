@@ -5,6 +5,7 @@
 // fold; guard it with golden vectors + a parity test (see REPORT.md, "what
 // remains"). Keep this header ASCII-only (a non-ASCII char stops the interface
 // generator; see the basecamp skill).
+#include <cmath>
 #include <string>
 #include <vector>
 #include <map>
@@ -80,6 +81,15 @@ inline std::string jstr(const json& j, const char* k, const std::string& def = s
     auto it = j.find(k);
     return (it != j.end() && it->is_string()) ? it->get<std::string>() : def;
 }
+// A schedule time: whole milliseconds since 1970 (engine.mjs timeOk). -1 = not a valid one.
+inline long long jtime(const json& j, const char* k) {
+    if (!j.is_object()) return -1;
+    auto it = j.find(k);
+    if (it == j.end() || !it->is_number()) return -1;
+    const double d = it->get<double>();
+    if (!(d >= 0 && d <= 9007199254740991.0) || d != std::floor(d)) return -1;
+    return (long long)d;
+}
 inline bool jbool(const json& j, const char* k, bool def) {
     if (!j.is_object()) return def;
     auto it = j.find(k);
@@ -128,6 +138,16 @@ inline std::string pollResults(const json& p) {
 
 // mergeEvents / compareHlc are now logos_sync::mergeEvents / compareHlc (aliased
 // above) — union-by-id + HLC sort, idempotent, byte-identical to QAKU's original.
+
+// What a session is doing at `now` (ms): "open" | "scheduled" | "ended" | "closed". Every device
+// works this out from the signed settings and its own clock (engine.mjs sessionPhase).
+inline std::string sessionPhase(const json& session, long long now) {
+    if (!session.is_object() || !jbool(session, "enabled", true)) return "closed";
+    const long long o = jtime(session, "opensAt"), c = jtime(session, "closesAt");
+    if (c > 0 && now >= c) return "ended";
+    if (o > 0 && now < o) return "scheduled";
+    return "open";
+}
 
 struct Admission { std::vector<Event> admitted; std::string owner; std::vector<std::string> admins; std::map<std::string, std::string> invites; bool isSession = false; };
 
@@ -237,13 +257,20 @@ inline json computeState(const std::vector<Event>& evs, const std::string& me = 
             if (!haveSession) { haveSession=true; session = {
                 {"id", jstr(p,"sessionId")}, {"title", jstr(p,"title")},
                 {"description", jstr(p,"description")}, {"owner", e.hlc.dev},
-                {"enabled", true}, {"moderationEnabled", false}, {"createdAt", e.hlc.wall} }; }
+                {"enabled", true}, {"moderationEnabled", jbool(p,"moderationEnabled",false)}, {"createdAt", e.hlc.wall} };
+                // A planned session is created with its settings: one message instead of two.
+                for (const char* k : {"opensAt", "closesAt"}) if (jtime(p, k) > 0) session[k] = jtime(p, k); }
         } else if (t == T::SESSION_CONFIG) {
             if (haveSession && p.is_object()) {   // typed fields only; a wrong-typed field is ignored
                 if (p.contains("title") && p["title"].is_string()) session["title"]=p["title"];
                 if (p.contains("description") && p["description"].is_string()) session["description"]=p["description"];
                 if (p.contains("enabled") && p["enabled"].is_boolean()) session["enabled"]=p["enabled"];
                 if (p.contains("moderationEnabled") && p["moderationEnabled"].is_boolean()) session["moderationEnabled"]=p["moderationEnabled"];
+                // Schedule (docs/adr/0002): the field is absent when there is none.
+                for (const char* k : {"opensAt", "closesAt"}) {
+                    const long long v = jtime(p, k);
+                    if (v == 0) session.erase(k); else if (v > 0) session[k] = v;
+                }
             }
         } else if (t == T::QUESTION_ADD) {
             // FIRST question.add for an id wins; a later duplicate is ignored.

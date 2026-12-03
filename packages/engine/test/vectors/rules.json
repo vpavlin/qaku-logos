@@ -198,7 +198,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -381,7 +383,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -733,7 +737,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": true
+    "moderationEnabled": true,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -877,7 +883,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -1037,7 +1045,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -1251,7 +1261,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -1469,7 +1481,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -1845,7 +1859,9 @@
     "title": "Town Hall",
     "description": "",
     "enabled": true,
-    "moderationEnabled": false
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 0
    },
    "owner": "S",
    "admins": [
@@ -1867,6 +1883,263 @@
    ],
    "polls": [],
    "eventCount": 16
+  }
+ },
+ {
+  "name": "schedule: last write wins per field, 0 clears, only an admin sets it, bad values are ignored",
+  "events": [
+   {
+    "v": 1,
+    "id": "e-create",
+    "type": "session.create",
+    "hlc": {
+     "wall": 1,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "sessionId": "sess",
+     "title": "Town Hall",
+     "description": ""
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s1",
+    "type": "session.config",
+    "hlc": {
+     "wall": 2,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "opensAt": 1800000000000,
+     "closesAt": 1800003600000
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s2",
+    "type": "session.config",
+    "hlc": {
+     "wall": 3,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "closesAt": 1800007200000
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s3",
+    "type": "session.config",
+    "hlc": {
+     "wall": 4,
+     "ctr": 0,
+     "dev": "A"
+    },
+    "dev": "A",
+    "payload": {
+     "opensAt": 5
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s4",
+    "type": "session.config",
+    "hlc": {
+     "wall": 5,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "opensAt": "1800000000001",
+     "closesAt": null
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s5",
+    "type": "session.config",
+    "hlc": {
+     "wall": 6,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "opensAt": -1,
+     "closesAt": 1.5
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s6",
+    "type": "session.config",
+    "hlc": {
+     "wall": 7,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "opensAt": 9007199254740992,
+     "closesAt": true
+    }
+   }
+  ],
+  "expect": {
+   "session": {
+    "id": "sess",
+    "title": "Town Hall",
+    "description": "",
+    "enabled": true,
+    "moderationEnabled": false,
+    "opensAt": 1800000000000,
+    "closesAt": 1800007200000
+   },
+   "owner": "S",
+   "admins": [
+    "S"
+   ],
+   "invites": {},
+   "names": {},
+   "questions": [],
+   "polls": [],
+   "eventCount": 6
+  }
+ },
+ {
+  "name": "schedule: cleared again",
+  "events": [
+   {
+    "v": 1,
+    "id": "e-create",
+    "type": "session.create",
+    "hlc": {
+     "wall": 1,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "sessionId": "sess",
+     "title": "Town Hall",
+     "description": ""
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s1",
+    "type": "session.config",
+    "hlc": {
+     "wall": 2,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "opensAt": 1800000000000,
+     "closesAt": 1800003600000
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s2",
+    "type": "session.config",
+    "hlc": {
+     "wall": 3,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "opensAt": 0
+    }
+   }
+  ],
+  "expect": {
+   "session": {
+    "id": "sess",
+    "title": "Town Hall",
+    "description": "",
+    "enabled": true,
+    "moderationEnabled": false,
+    "opensAt": 0,
+    "closesAt": 1800003600000
+   },
+   "owner": "S",
+   "admins": [
+    "S"
+   ],
+   "invites": {},
+   "names": {},
+   "questions": [],
+   "polls": [],
+   "eventCount": 3
+  }
+ },
+ {
+  "name": "schedule: a planned session is created with its settings, bad ones are ignored",
+  "events": [
+   {
+    "v": 1,
+    "id": "e-create",
+    "type": "session.create",
+    "hlc": {
+     "wall": 1,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "sessionId": "sess",
+     "title": "Talk 1",
+     "description": "",
+     "opensAt": 1800000000000,
+     "closesAt": "x",
+     "moderationEnabled": true
+    }
+   },
+   {
+    "v": 1,
+    "id": "e-s1",
+    "type": "session.config",
+    "hlc": {
+     "wall": 2,
+     "ctr": 0,
+     "dev": "S"
+    },
+    "dev": "S",
+    "payload": {
+     "closesAt": 1800003600000
+    }
+   }
+  ],
+  "expect": {
+   "session": {
+    "id": "sess",
+    "title": "Talk 1",
+    "description": "",
+    "enabled": true,
+    "moderationEnabled": true,
+    "opensAt": 1800000000000,
+    "closesAt": 1800003600000
+   },
+   "owner": "S",
+   "admins": [
+    "S"
+   ],
+   "invites": {},
+   "names": {},
+   "questions": [],
+   "polls": [],
+   "eventCount": 2
   }
  }
 ]

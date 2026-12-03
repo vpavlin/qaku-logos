@@ -38,7 +38,8 @@ static json project(const json& st) {
     json out;
     const json& s = st["session"];
     out["session"] = s.is_object() ? json{{"id", s["id"]}, {"title", s["title"]}, {"description", s["description"]},
-                                          {"enabled", s["enabled"]}, {"moderationEnabled", s["moderationEnabled"]}} : json(nullptr);
+                                          {"enabled", s["enabled"]}, {"moderationEnabled", s["moderationEnabled"]},
+                                          {"opensAt", s.value("opensAt", 0LL)}, {"closesAt", s.value("closesAt", 0LL)}} : json(nullptr);
     out["owner"] = st["owner"];
     std::vector<std::string> admins = st["admins"].get<std::vector<std::string>>();
     std::sort(admins.begin(), admins.end());

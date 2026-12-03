@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 export const EventType = {
   // --- session lifecycle (owner/admin gated after create) ---
   SESSION_CREATE: "session.create",   // author (hlc.dev) = founding owner
-  SESSION_CONFIG: "session.config",   // LWW-by-HLC per field (title/desc/enabled/moderation)
+  SESSION_CONFIG: "session.config",   // LWW-by-HLC per field (title/desc/enabled/moderation/opensAt/closesAt)
   ADMIN_ADD: "admin.add",             // owner/admin grants admin
   ADMIN_REMOVE: "admin.remove",       // owner/admin revokes admin (soft; owner is permanent)
   // --- moderator invite tickets (qaku ADR 0001): no address needed up front ---
@@ -61,12 +61,12 @@ export function makeEvent(type, hlc, payload, id = randomUUID()) {
 
 // Typed constructors — thin sugar over makeEvent, documenting each payload shape.
 export const ev = {
-  sessionCreate: (hlc, { sessionId, title, description = "" }, id) =>
-    makeEvent(EventType.SESSION_CREATE, hlc, { sessionId, title, description }, id),
+  sessionCreate: (hlc, { sessionId, title, description = "", ...settings }, id) =>
+    makeEvent(EventType.SESSION_CREATE, hlc, { sessionId, title, description, ...settings }, id),
 
   // Any subset of fields; only provided keys apply (field-scoped LWW-by-HLC).
-  sessionConfig: (hlc, { title, description, enabled, moderationEnabled }, id) =>
-    makeEvent(EventType.SESSION_CONFIG, hlc, { title, description, enabled, moderationEnabled }, id),
+  sessionConfig: (hlc, { title, description, enabled, moderationEnabled, opensAt, closesAt }, id) =>
+    makeEvent(EventType.SESSION_CONFIG, hlc, { title, description, enabled, moderationEnabled, opensAt, closesAt }, id),
 
   adminAdd: (hlc, { memberId, name }, id) =>
     makeEvent(EventType.ADMIN_ADD, hlc, { memberId, name }, id),

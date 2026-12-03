@@ -255,7 +255,7 @@ void QakuCoreImpl::applySecret(Session& s, const qaku::Bytes& secret, bool persi
     if (persist) qaku::persist::writePairKey(s.dir, secret);   // <dir>/pair.key (no-op if dir empty)
     // If delivery is already up, join this session's topic + seed its log. Else
     // the first snapshot()/hub tick bootstraps delivery and subscribes them all.
-    if (m_nodeReady) { joinTransport(s); sealAndSendJson(s, logos_sync::catchup::buildInitial(s.log, m_deviceId)); }
+    if (m_nodeReady) { joinTransport(s); paceReset(s); }   // joining: the caller also opens a round
 }
 
 qaku::HLC QakuCoreImpl::nextHlc(Session& s) {
@@ -498,14 +498,22 @@ void QakuCoreImpl::onContextReady() {
     m_hubTimer = new QTimer();
     QObject::connect(m_hubTimer, &QTimer::timeout, [this]{
         std::lock_guard<std::recursive_mutex> lk(m_mtx);
+        if (++m_tick % 3 == 0) {   // every 15 s
         // Retry identities that are waiting on Loam (locked root, no answer yet).
         bool waiting = false;
         for (auto& kv : m_sessions) if (!kv.second.outbox.empty() || (kv.second.idMode == "loam" && kv.second.idAddress.empty())) waiting = true;
         if (waiting) { if (!m_hdKnown) queryHdStatus(); pumpAllIdentities(); }
-        if (!m_nodeReady) { if (std::getenv("QAKU_HUB")) bootstrapDelivery(); return; }
-        catchupRound();
+        if (!m_nodeReady && std::getenv("QAKU_HUB")) bootstrapDelivery();
+        }
+        if (!m_nodeReady) return;
+        // Each session decides for itself when it needs a round (loam-sync ADR 0021): under RLN every
+        // message comes out of one budget, and a fixed 15 s round per room spent it on silence.
+        for (auto& kv : m_sessions) {
+            Session& s = kv.second;
+            if (s.haveKey && !s.fresh && s.pace.due(nowMs(), s.log.empty())) catchupRound(s);
+        }
     });
-    m_hubTimer->start(15000);
+    m_hubTimer->start(5000);
     // Receive-path debounce (see scheduleFlush). Same thread as the delivery callbacks.
     m_flushTimer = new QTimer();
     m_flushTimer->setSingleShot(true);
@@ -520,7 +528,7 @@ void QakuCoreImpl::onContextReady() {
 std::string QakuCoreImpl::setSecret(std::string secretHex) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (m_sessions.empty()) newSessionEntry();
-    try { applySecret(cur(), fromHex(secretHex), true); cur().fresh = false; } catch (const std::exception& e) { return std::string("{\"error\":\"") + e.what() + "\"}"; }
+    try { applySecret(cur(), fromHex(secretHex), true); cur().fresh = false; catchupRound(cur()); } catch (const std::exception& e) { return std::string("{\"error\":\"") + e.what() + "\"}"; }
     publishState(); return snapshot();
 }
 std::string QakuCoreImpl::setDeviceId(std::string deviceId) {
@@ -594,6 +602,7 @@ void QakuCoreImpl::pushEvent(Session& s, Event e, bool broadcast) {
         auto pos = std::upper_bound(s.log.begin(), s.log.end(), e,
             [](const Event& x, const Event& y) { return qaku::compareHlc(x.hlc, y.hlc) < 0; });
         s.log.insert(pos, e);
+        s.pace.changed(nowMs());
         if (e.hlc.wall > s.wall) { s.wall = e.hlc.wall; s.ctr = e.hlc.ctr; }
         scheduleFlush(s);
         return;
@@ -609,6 +618,7 @@ void QakuCoreImpl::commitOwn(Session& s, const Event& e) {
     if (s.ids.count(e.id)) return;
     s.ids.insert(e.id);
     s.log = qaku::mergeEvents(s.log, { e });
+    s.pace.changed(nowMs());
     if (e.hlc.wall > s.wall) { s.wall = e.hlc.wall; s.ctr = e.hlc.ctr; }
     savePersistedLog(s);   // rewrite <dir>/log.json (small; off any IPC hot path)
     // Our own new event: mark "queued" (durable) BEFORE sending; sealAndSend clears it
@@ -885,7 +895,13 @@ void QakuCoreImpl::publishState() {
         try { cs = qaku::computeState(e.log); } catch (const std::exception&) { cs = json::object(); }   // one bad session must not hide the list
         std::string title;
         bool open = true;
-        if (cs.is_object() && cs.contains("session") && cs["session"].is_object()) { title = qaku::jstr(cs["session"], "title"); open = qaku::jbool(cs["session"], "enabled", true); }
+        long long opensAt = 0, closesAt = 0;
+        if (cs.is_object() && cs.contains("session") && cs["session"].is_object()) {
+            const json& ses = cs["session"];
+            title = qaku::jstr(ses, "title");
+            open = qaku::jbool(ses, "enabled", true);
+            opensAt = std::max(0LL, qaku::jtime(ses, "opensAt")); closesAt = std::max(0LL, qaku::jtime(ses, "closesAt"));
+        }
         sessions.push_back({
             {"id", e.id},
             {"title", title.empty() ? std::string("Untitled Q&A") : title},
@@ -893,6 +909,9 @@ void QakuCoreImpl::publishState() {
             {"role", roleFor(e.log, addrOf(e), roomIdOf(e))},
             {"questions", qaku::jget<json::number_integer_t>(cs, "questionCount", 0)},
             {"open", open},
+            {"opensAt", opensAt},
+            {"closesAt", closesAt},
+            {"shareUri", e.haveKey ? (std::string(kShareScheme) + hex(e.identity.secret)) : std::string()},
             {"unread", 0},
             {"current", e.id == m_current}
         });
@@ -925,13 +944,10 @@ std::string QakuCoreImpl::snapshot() {
 }
 std::string QakuCoreImpl::resync() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
-    // PERIODIC re-broadcast (hub tick): rate-limited to once per 60s. Re-broadcasting
-    // the whole log every 15s from every peer amplified into a shard flood. SYNC_REQ
-    // (on-demand, below) covers a joining peer's catch-up; this is just a slow safety
-    // net for peers that missed live traffic.
-    if (m_nodeReady && nowMs() - m_lastPeriodicReserveMs >= 60000) {
+    // "Sync now" for the selected session: one round, then frequent ones for a while.
+    if (m_nodeReady && nowMs() - m_lastPeriodicReserveMs >= 10000) {
         m_lastPeriodicReserveMs = nowMs();
-        catchupRound();   // RBSR: reconcile the delta with whoever's online, not a whole-log re-serve
+        if (cur().haveKey) { catchupRound(cur()); paceReset(cur()); }
     }
     publishState(); return m_snapshot;
 }
@@ -969,6 +985,43 @@ std::string QakuCoreImpl::createSession(std::string title, std::string descripti
     emitProfileSet(cur());   // announce our display name on this session's topic
     saveSessions();   // capture the session title in the registry
     return snapshot();
+}
+std::string QakuCoreImpl::createSessions(std::string planJson) {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    const json plan = json::parse(planJson, nullptr, false);
+    if (!plan.is_object() || !plan.contains("rooms") || !plan["rooms"].is_array() || plan["rooms"].empty())
+        return "{\"error\":\"the plan has no rooms\"}";
+    const json& rooms = plan["rooms"];
+    if (rooms.size() > 100) return "{\"error\":\"at most 100 rooms at once\"}";
+    for (size_t i = 0; i < rooms.size(); i++) {
+        const json& r = rooms[i];
+        const std::string where = "row " + std::to_string(i + 1) + ": ";
+        if (trim(qaku::jstr(r, "title")).empty()) return safeDump({{"error", where + "no title"}});
+        for (const char* k : {"opensAt", "closesAt"})
+            if (r.contains(k) && qaku::jtime(r, k) < 0) return safeDump({{"error", where + "bad time"}});
+        const long long o = qaku::jtime(r, "opensAt"), c = qaku::jtime(r, "closesAt");
+        if (o > 0 && c > 0 && c <= o) return safeDump({{"error", where + "it has to close after it opens"}});
+    }
+    const std::string before = m_current;
+    const bool wasFresh = !m_sessions.empty() && cur().fresh;
+    json out = json::array();
+    for (const auto& r : rooms) {
+        Session& s = newSessionEntry();
+        s.fresh = false;
+        const std::string title = trim(qaku::jstr(r, "title"));
+        json p = {{"sessionId", s.fingerprint}, {"title", title}, {"description", trim(qaku::jstr(r, "description"))}};
+        for (const char* k : {"opensAt", "closesAt"}) if (qaku::jtime(r, k) > 0) p[k] = qaku::jtime(r, k);
+        if (qaku::jbool(plan, "moderationEnabled", false)) p["moderationEnabled"] = true;
+        pushEvent(s, mkEvent(qaku::T::SESSION_CREATE, nextHlc(s), p), true);
+        emitProfileSet(s);
+        const std::string link = qaku::jbool(plan, "moderatorLinks", false) ? applyInvite(s) : std::string();
+        out.push_back({{"id", s.id}, {"title", title}, {"shareUri", std::string(kShareScheme) + hex(s.identity.secret)}, {"inviteLink", link}});
+    }
+    // Stay where the user was, unless that was the empty default slot.
+    m_current = (!before.empty() && !wasFresh) ? before : qaku::jstr(out[0], "id");
+    saveSessions();
+    publishState();
+    return safeDump({{"ok", true}, {"rooms", out}});
 }
 // Author our display name (if set) into a keyed session, so peers render a pseudonym
 // instead of the raw address. Self-scoped (names our OWN address) → safe for anyone.
@@ -1012,15 +1065,35 @@ std::string QakuCoreImpl::joinSession(std::string secretHex) {
     applySecret(*target, s, true);   // writes the joined session's pair.key
     target->fresh = false;
     m_current = target->id;
+    catchupRound(*target);
     emitProfileSet(*target);   // announce our display name on the joined topic
     claim(*target);
     saveSessions();
     return snapshot();
 }
+std::string QakuCoreImpl::joinLinks(std::string text) {
+    std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    const std::string before = m_current;
+    const bool wasFresh = !m_sessions.empty() && cur().fresh;
+    int joined = 0, failed = 0;
+    std::string first;
+    std::stringstream ss(text);
+    for (std::string w; ss >> w && joined + failed < 200;) {
+        if (w.find(kShareScheme) == std::string::npos && !isHex64(w)) continue;   // a title next to the link
+        const json r = json::parse(joinSession(w), nullptr, false);
+        if (r.is_object() && r.contains("error")) { failed++; continue; }
+        if (!joined++) first = m_current;
+    }
+    if (!joined && !failed) return "{\"error\":\"no Qaku link in there\"}";
+    if (joined) { m_current = wasFresh || before.empty() ? first : before; saveSessions(); publishState(); }
+    return safeDump({{"ok", joined > 0}, {"joined", joined}, {"failed", failed}});
+}
 std::string QakuCoreImpl::switchSession(std::string id) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (!m_sessions.count(id)) return "{\"error\":\"no such session\"}";
-    m_current = id; saveSessions(); return snapshot();
+    m_current = id;
+    if (m_nodeReady && nowMs() - cur().paceResetMs > 60000) paceReset(cur());   // someone is looking at it
+    saveSessions(); return snapshot();
 }
 std::string QakuCoreImpl::deleteSession(std::string id) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
@@ -1042,12 +1115,32 @@ std::string QakuCoreImpl::setConfig(std::string patchJson) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     std::string g = adminGuard(); if (!g.empty()) return g;
     json p; try { p = json::parse(patchJson); } catch (...) { return "{\"error\":\"bad patch json\"}"; }
+    if (!p.is_object() || p.empty()) return "{\"error\":\"nothing to change\"}";
+    for (auto it = p.begin(); it != p.end(); ++it) {
+        const std::string& k = it.key();
+        const bool ok = (k == "title" || k == "description") ? it->is_string()
+                      : (k == "enabled" || k == "moderationEnabled") ? it->is_boolean()
+                      : (k == "opensAt" || k == "closesAt") ? qaku::jtime(p, k.c_str()) >= 0 : false;
+        if (!ok) return safeDump({{"error", "bad setting: " + k}});
+    }
+    if (p.contains("title") && trim(qaku::jstr(p, "title")).empty()) return "{\"error\":\"a Q&A needs a title\"}";
+    {
+        // A schedule that would never be open is a mistake, whichever half of it changes.
+        const json now = foldOf(cur());
+        const json ses = now.contains("session") ? now["session"] : json();
+        const long long o = p.contains("opensAt") ? qaku::jtime(p, "opensAt") : std::max(0LL, qaku::jtime(ses, "opensAt"));
+        const long long c = p.contains("closesAt") ? qaku::jtime(p, "closesAt") : std::max(0LL, qaku::jtime(ses, "closesAt"));
+        if (o > 0 && c > 0 && c <= o) return "{\"error\":\"it has to close after it opens\"}";
+    }
     pushEvent(cur(), mkEvent(qaku::T::SESSION_CONFIG, nextHlc(cur()), p), true);
     saveSessions();   // a config patch may rename the session; refresh the registry title
     return snapshot();
 }
 std::string QakuCoreImpl::addAdmin(std::string memberId, std::string name) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx); std::string g = adminGuard(); if (!g.empty()) return g;
+    memberId = lower(trim(memberId));
+    if (memberId.size() != 42 || memberId.compare(0, 2, "0x") != 0 || memberId.find_first_not_of("0123456789abcdef", 2) != std::string::npos)
+        return "{\"error\":\"an admin is an address: 0x and 40 letters or digits\"}";
     pushEvent(cur(), mkEvent(qaku::T::ADMIN_ADD, nextHlc(cur()), {{"memberId", memberId}, {"name", name}}), true); return snapshot();
 }
 std::string QakuCoreImpl::removeAdmin(std::string memberId) {
@@ -1060,11 +1153,16 @@ std::string QakuCoreImpl::removeAdmin(std::string memberId) {
 std::string QakuCoreImpl::createInvite() {
     std::lock_guard<std::recursive_mutex> lk(m_mtx); std::string g = adminGuard(); if (!g.empty()) return g;
     if (!cur().haveKey) return "{\"error\":\"no session key\"}";
-    qaku::SignId t = qaku::generateIdentity();
-    if (!t.valid) return "{\"error\":\"could not make a ticket key\"}";
-    pushEvent(cur(), mkEvent(qaku::T::MEMBER_INVITE, nextHlc(cur()), {{"ticket", t.address}, {"role", "admin"}}), true);
-    cur().inviteLink = std::string(kShareScheme) + hex(cur().identity.secret) + "&inv=" + hex(t.priv);
+    const std::string link = applyInvite(cur());
+    if (link.empty()) return "{\"error\":\"could not make a ticket key\"}";
+    cur().inviteLink = link;
     return snapshot();   // the link is in snapshot().inviteLink (shown once, never persisted)
+}
+std::string QakuCoreImpl::applyInvite(Session& s) {
+    qaku::SignId t = qaku::generateIdentity();
+    if (!t.valid) return "";
+    pushEvent(s, mkEvent(qaku::T::MEMBER_INVITE, nextHlc(s), {{"ticket", t.address}, {"role", "admin"}}), true);
+    return std::string(kShareScheme) + hex(s.identity.secret) + "&inv=" + hex(t.priv);
 }
 std::string QakuCoreImpl::revokeInvite(std::string ticket) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx); std::string g = adminGuard(); if (!g.empty()) return g;
@@ -1077,6 +1175,14 @@ std::string QakuCoreImpl::revokeInvite(std::string ticket) {
 // --- questions ---
 std::string QakuCoreImpl::addQuestion(std::string content) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    if (trim(content).empty()) return "{\"error\":\"the question is empty\"}";
+    {
+        // Guests can't ask before it opens or after it ends; owner and admins can prepare questions.
+        const json f = foldOf(cur());
+        const std::string phase = f.contains("session") && f["session"].is_object() ? qaku::sessionPhase(f["session"], nowMs()) : "open";
+        if (phase != "open" && !adminGuard().empty())
+            return phase == "scheduled" ? "{\"error\":\"this Q&A hasn't opened yet\"}" : "{\"error\":\"this Q&A is closed\"}";
+    }
     qaku::Bytes r(6); RAND_bytes(r.data(), 6);
     pushEvent(cur(), mkEvent(qaku::T::QUESTION_ADD, nextHlc(cur()), {{"questionId", qaku::toHex(r.data(),6)}, {"content", content}}), true); return snapshot();
 }
@@ -1192,9 +1298,15 @@ void QakuCoreImpl::bootstrapDelivery() {
                 m_nodeReady = true;
                 joinAllTransports();
                 setStatus("Connected - " + std::to_string(m_order.size()) + " session(s)");
-                // Seed the log ONCE on node-up. A joining peer pulls reliably via SYNC_REQ, so
-                // a single seed is enough; the periodic resync (rate-limited) is the safety net.
-                catchupRound();   // RBSR: reconcile the delta with whoever's online, not a whole-log re-serve
+                // The room on screen asks right away; the others within 15 s, spread out. Our own
+                // events written while offline go out now, instead of waiting for a peer to ask.
+                if (cur().haveKey && !cur().fresh) catchupRound(cur());
+                for (auto& kv : m_sessions) {
+                    paceReset(kv.second);
+                    if (m_unpublished.empty()) continue;
+                    const std::vector<Event> log = kv.second.log;
+                    for (const auto& e : log) if (m_unpublished.count(e.id)) sealAndSend(kv.second, e);
+                }
                 publishState();
             } catch (const std::exception& ex) {
                 fprintf(stderr, "QAKUDBG ready EXCEPTION: %s\n", ex.what());
@@ -1202,44 +1314,16 @@ void QakuCoreImpl::bootstrapDelivery() {
         });
     }
     setStatus("Connecting...");
-    // RELAY node with the logos.test fleet entry nodes PINNED. Bare
-    // {mode:Core,preset:...} gives ZERO bootstrap nodes ("seed node, no bootstrap") —
-    // the node drifts off the fleet, joins no shard mesh, and logs "No peers for topic"/
-    // "NoPeersToPublish": it prints "Connected" (start() ok) but publishes/receives
-    // NOTHING. The phone pins these same 6 nodes and meshes; the desktop must too or the
-    // two never meet.
-    //
-    // FLEET = logos.test (cluster 2). We were on logos.dev, but logos.dev migrated to
-    // CLUSTER 3 while liblogosdelivery's baked preset still maps logos.dev→cluster 2 — so
-    // a fresh node dialed the now-cluster-3 boxes with cluster-2 config and never meshed.
-    // logos.test stays cluster 2, keeping qaku's shard (sha256("qaku"+"1") % 8 = 0) valid.
-    // Custom Reliable-Channels delivery (8ad99f10): its parser REJECTS `messagingOverrides`
-    // (the old v0.1.3/v0.2.0 shape) and accepts TOP-LEVEL `entryNodes` — the 6 logos.test fleet
-    // nodes as explicit bootstrap peers, which is what actually meshes the node (preset discv5
-    // alone peer-drops). Same shape kym_core uses via KYM_DELIVERY_CFG; verified: perun_core on
-    // this delivery dials the fleet + nodeReady with this config. A hub overrides ports via
-    // QAKU_DELIVERY_CFG (camelCase tcpPort/discv5UdpPort, this delivery's schema).
-    LogosMap cfg = {
-        {"mode", "Core"}, {"preset", "logos.test"}, {"relay", true},
-        {"entryNodes", {
-            "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-            "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-            "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-            "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-            "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-            "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV",
-        }},
-    };
+    // loam_core (0.8.1 and later) knows the fleet's current entry nodes. Don't pin them here: the
+    // logos.test node keys were rotated on 2026-11-27 and every pinned copy went stale.
+    LogosMap cfg = { {"mode", "Core"}, {"preset", "logos.test"}, {"relay", true} };
     if (const char* ov = std::getenv("QAKU_DELIVERY_CFG")) {
         auto j = json::parse(ov, nullptr, false);
         if (j.is_object()) for (auto it = j.begin(); it != j.end(); ++it) cfg[it.key()] = it.value();
     }
-    // loam-only flags loam_core strips from the node cfg before forwarding the rest to the
-    // delivery node verbatim: qaku always rides SDS Reliable Channels (useChannels=true), and
-    // hubMode makes loam_core delay createNode by 1500ms so our onReceived handler IPC lands
+    // loam-only flag, stripped before the rest goes to the delivery node: hubMode makes loam_core delay createNode by 1500ms so our onReceived handler IPC lands
     // before the node comes up (the headless "register handlers first" gap) — replacing qaku's
     // old QAKU_HUB QTimer::singleShot(1500) here.
-    cfg["useChannels"] = true;
     cfg["hubMode"] = (std::getenv("QAKU_HUB") != nullptr);
     std::string cfgStr = cfg.dump();
     fprintf(stderr, "QAKU bootstrapDelivery cfg=%s\n", cfgStr.c_str());
@@ -1290,17 +1374,14 @@ void QakuCoreImpl::sealAndSendJson(Session& s, const nlohmann::json& msg) {
     m_txTotal++;
 }
 
-// One RBSR catch-up round: publish a bounded "fp" over each held session's id-set. The peer's
+// One RBSR catch-up round: publish a bounded "fp" over the session's id-set. The peer's
 // respond() splits/reconciles and serves ONLY the exact events either side lacks — never the whole
-// log. Runs on connect and on the periodic timer for EVERY client, so dropped messages are
+// log. Runs on connect and when the session's Pacer says so, for EVERY client, so dropped messages are
 // recovered instead of lost. This is what replaces the whole-log SYNC_REQ flood (the 19KB frames).
-void QakuCoreImpl::catchupRound() {
-    for (auto& kv : m_sessions) {
-        Session& s = kv.second;
-        if (!s.haveKey || !m_nodeReady) continue;
-        sealAndSendJson(s, logos_sync::catchup::buildInitial(s.log, m_deviceId));
-    }
+void QakuCoreImpl::catchupRound(Session& s) {
+    if (s.haveKey && m_nodeReady) sealAndSendJson(s, logos_sync::catchup::buildInitial(s.log, m_deviceId));
 }
+void QakuCoreImpl::paceReset(Session& s) { s.paceResetMs = nowMs(); s.pace.reset(s.paceResetMs); }
 
 bool QakuCoreImpl::deliverySend(const std::string& topic, const std::string& sealedB64) {
     if (!m_nodeReady) return false;
@@ -1353,8 +1434,21 @@ bool QakuCoreImpl::openAndPush(Session& s, const std::string& sealed) {
         if (qaku::jget<int>(o, "v", 0) == 2 && (t == "fp" || t == "ids" || t == "need")) {
             if (!qaku::catchupWellFormed(o)) return true;   // malformed: respond() would throw / assert-abort
             auto stp = logos_sync::catchup::respond(s.log, o, m_deviceId);
-            for (auto& reply : stp.replies) sealAndSendJson(s, reply);
-            for (auto& ev : stp.serve)   sealAndSend(s, ev);
+            const long long now = nowMs();
+            if (logos_sync::catchup::isRoot(o) && qaku::jstr(o, "from") != m_deviceId) {
+                if (stp.replies.empty() && stp.serve.empty()) s.pace.heardSame(); else s.pace.heardDifferent(o, now);
+            }
+            // Several holders may answer one round: ask for, and serve, each event once.
+            for (auto& reply : stp.replies) {
+                if (qaku::jstr(reply, "t") == "need") {
+                    json ids = json::array();
+                    for (auto& x : reply["ids"]) if (s.asked.fresh(x.get<std::string>(), now)) ids.push_back(x);
+                    if (ids.empty()) continue;
+                    reply["ids"] = ids;
+                }
+                sealAndSendJson(s, reply);
+            }
+            for (auto& ev : stp.serve) if (s.served.fresh(ev.id, now)) sealAndSend(s, ev);
             return true;
         }
         if (type == "SYNC_REQ") {

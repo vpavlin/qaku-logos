@@ -46,6 +46,9 @@ export function mergeEvents(...logs) {
 // as a non-string. Missing / null / wrong-typed => the default. Mirrors jget() in
 // qaku_engine.hpp so both engines see the same value for the same bytes.
 function str(v, def = "") { return typeof v === "string" ? v : def; }
+// A schedule time: whole milliseconds since 1970, 0 = none; anything else is ignored.
+// Same check as jtime() in qaku_engine.hpp.
+function timeOk(v) { return typeof v === "number" && Number.isSafeInteger(v) && v >= 0; }
 function bool(v, def) { return typeof v === "boolean" ? v : def; }
 // Poll options: an array of objects with a non-empty string id; anything else is dropped
 // (a non-array crashed the fold; an id-less option would soak up malformed votes).
@@ -59,6 +62,19 @@ export function clipName(s) { return [...str(s)].slice(0, NAME_MAX).join(""); }
 // predate the field) or "afterVote". Display-only - the tally is always folded.
 function resultsOf(v) { return v === "afterVote" ? "afterVote" : "always"; }
 function payloadOf(e) { return e.payload !== null && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {}; }
+
+/**
+ * What a session is doing at `now` (ms): "open" | "scheduled" (opens later) | "ended" (past
+ * closesAt) | "closed" (switched off by hand, which wins). Every device works this out from
+ * the signed settings and its own clock, so nothing has to be online at the start or the end.
+ * Same as qaku::sessionPhase.
+ */
+export function sessionPhase(session, now) {
+  if (!session || session.enabled === false) return "closed";
+  if (session.closesAt && now >= session.closesAt) return "ended";
+  if (session.opensAt && now < session.opensAt) return "scheduled";
+  return "open";
+}
 
 const ADMIN_EVENTS = new Set([EventType.ADMIN_ADD, EventType.ADMIN_REMOVE]);
 // Events only an owner/admin may author.
@@ -231,7 +247,10 @@ export function computeState(events, opts = {}) {
       case EventType.SESSION_CREATE:
         if (!session) session = {
           id: str(p.sessionId), title: str(p.title), description: str(p.description),
-          owner: e.hlc.dev, enabled: true, moderationEnabled: false, createdAt: e.hlc.wall,
+          owner: e.hlc.dev, enabled: true, moderationEnabled: bool(p.moderationEnabled, false), createdAt: e.hlc.wall,
+          // A planned session is created with its settings: one message instead of two.
+          ...(timeOk(p.opensAt) && p.opensAt ? { opensAt: p.opensAt } : {}),
+          ...(timeOk(p.closesAt) && p.closesAt ? { closesAt: p.closesAt } : {}),
         };
         break;
       case EventType.SESSION_CONFIG:
@@ -240,6 +259,8 @@ export function computeState(events, opts = {}) {
           if (typeof p.description === "string") session.description = p.description;
           if (typeof p.enabled === "boolean") session.enabled = p.enabled;
           if (typeof p.moderationEnabled === "boolean") session.moderationEnabled = p.moderationEnabled;
+          // Schedule (docs/adr/0002): the field is absent when there is none.
+          for (const k of ["opensAt", "closesAt"]) if (timeOk(p[k])) { if (p[k] === 0) delete session[k]; else session[k] = p[k]; }
         }
         break;
       case EventType.QUESTION_ADD: {

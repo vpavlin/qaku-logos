@@ -16,7 +16,7 @@ export function E(id, type, wall, dev, payload) {
 export function project(st) {
   const s = st.session;
   return {
-    session: s ? { id: s.id, title: s.title, description: s.description, enabled: s.enabled, moderationEnabled: s.moderationEnabled } : null,
+    session: s ? { id: s.id, title: s.title, description: s.description, enabled: s.enabled, moderationEnabled: s.moderationEnabled, opensAt: s.opensAt || 0, closesAt: s.closesAt || 0 } : null,
     owner: st.owner || "",
     admins: [...st.admins].sort(),
     invites: st.invites,
@@ -159,6 +159,33 @@ export const cases = [
       E("e-xf", "session.config", 24, "S", "title"),
       E("e-xg", "profile.set", 25, "A", ["name"]),
       E("e-xh", "admin.remove", 26, "S", null),
+    ],
+  },
+  {
+    name: "schedule: last write wins per field, 0 clears, only an admin sets it, bad values are ignored",
+    events: [
+      create(),
+      E("e-s1", "session.config", 2, "S", { opensAt: 1800000000000, closesAt: 1800003600000 }),
+      E("e-s2", "session.config", 3, "S", { closesAt: 1800007200000 }),
+      E("e-s3", "session.config", 4, "A", { opensAt: 5 }),
+      E("e-s4", "session.config", 5, "S", { opensAt: "1800000000001", closesAt: null }),
+      E("e-s5", "session.config", 6, "S", { opensAt: -1, closesAt: 1.5 }),
+      E("e-s6", "session.config", 7, "S", { opensAt: 9007199254740992, closesAt: true }),
+    ],
+  },
+  {
+    name: "schedule: cleared again",
+    events: [
+      create(),
+      E("e-s1", "session.config", 2, "S", { opensAt: 1800000000000, closesAt: 1800003600000 }),
+      E("e-s2", "session.config", 3, "S", { opensAt: 0 }),
+    ],
+  },
+  {
+    name: "schedule: a planned session is created with its settings, bad ones are ignored",
+    events: [
+      E("e-create", "session.create", 1, "S", { sessionId: "sess", title: "Talk 1", description: "", opensAt: 1800000000000, closesAt: "x", moderationEnabled: true }),
+      E("e-s1", "session.config", 2, "S", { closesAt: 1800003600000 }),
     ],
   },
 ];
