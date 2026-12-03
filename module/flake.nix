@@ -5,7 +5,7 @@
     # port/0.3: builder 0.3.1 — the same builder as qaku_core and loam_core (one SDK).
     logos-module-builder.url = "github:logos-co/logos-module-builder/0.3.1";
     # The QAKU engine/sync CORE module — this ui module is a thin view over it.
-    qaku_core.url = "github:vpavlin/qaku-logos/5e63cb2567a0d82853386e382b93afe5cb47e90a?dir=qaku_core";
+    qaku_core.url = "github:vpavlin/qaku-logos/f9142c52353881e2f2bf33e880488e8158262825?dir=qaku_core";
   };
 
   outputs = inputs@{ logos-module-builder, ... }:

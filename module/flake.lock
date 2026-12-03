@@ -175555,18 +175555,18 @@
       },
       "locked": {
         "dir": "qaku_core",
-        "lastModified": 1796318307,
-        "narHash": "sha256-0h4ymGdfL/tr4FNALAIZcXPc9i9sTA+rDSIqmQnSa+0=",
+        "lastModified": 1796320830,
+        "narHash": "sha256-c0l9HMdVm/5tkkZ/wd18MpX74A8z/gdG2e3w+WFJ7b8=",
         "owner": "vpavlin",
         "repo": "qaku-logos",
-        "rev": "5e63cb2567a0d82853386e382b93afe5cb47e90a",
+        "rev": "f9142c52353881e2f2bf33e880488e8158262825",
         "type": "github"
       },
       "original": {
         "dir": "qaku_core",
         "owner": "vpavlin",
         "repo": "qaku-logos",
-        "rev": "5e63cb2567a0d82853386e382b93afe5cb47e90a",
+        "rev": "f9142c52353881e2f2bf33e880488e8158262825",
         "type": "github"
       }
     },
