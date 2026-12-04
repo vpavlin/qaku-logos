@@ -67,6 +67,17 @@ export function extractSecret(input: string): string { return parseJoinLink(inpu
 const LOAM_ADDR = /^0x[0-9a-f]{40}$/;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// A control frame (catch-up round, ids, need, legacy SYNC_REQ) that is history: through Loam the store
+// pull arrives on the live path, so it is told by its meta — source "history", or a network timestamp
+// older than 90 s (the network's, not the sender's: a sender can't make an old frame look new). Events
+// from history still fold; only control frames are skipped. No meta (an older Loam) = treat as live.
+const STALE_CTRL_MS = 90_000;
+function isStale(meta?: { tsMs: number; source: string }): boolean {
+  if (!meta) return false;
+  if (meta.source === "history") return true;
+  return meta.tsMs > 0 && Date.now() - meta.tsMs > STALE_CTRL_MS;
+}
+
 export class Sessions {
   private rooms = new Map<string, Room>();   // topic -> Room
   private byHash = new Map<string, Room>();   // topicHash -> Room
@@ -203,7 +214,7 @@ export class Sessions {
 
   private async connect(onStatus?: (s: string) => void) {
     try {
-      await transport.start({ deviceId: this.deviceId, topics: [...this.rooms.keys()], onStatus, onReceive: (t, c) => this.onCandidates(t, c) });
+      await transport.start({ deviceId: this.deviceId, topics: [...this.rooms.keys()], onStatus, onReceive: (t, c, meta) => this.onCandidates(t, c, false, meta) });
       this.started = true;
       this.connectedAt = Date.now();
       this.emit();
@@ -258,7 +269,23 @@ export class Sessions {
   // Route an inbound payload to the room owning that topic; open with the room key; fold.
   // fromStore: replayed from the fleet store's history. Only events count there; old catch-up control
   // frames (fingerprints, requests) are stale and answering them would re-send events for nothing.
-  private onCandidates(topic: string, candidates: Uint8Array[], fromStore = false): boolean {
+  // Sends per kind in the current RLN window (10 min): every send costs one message of the phone's
+  // shared RLN quota (100 per window, all apps together). Shown in the Loam debug panel.
+  private sendWin = 0;
+  private sends = new Map<string, number>();
+  private staleIgnored = 0;
+  private countSend(kind: string) {
+    const w = Math.floor(Date.now() / 600_000);
+    if (w !== this.sendWin) { this.sendWin = w; this.sends.clear(); this.staleIgnored = 0; }
+    this.sends.set(kind, (this.sends.get(kind) ?? 0) + 1);
+  }
+  sendStats(): { total: number; byKind: Record<string, number>; staleIgnored: number } {
+    if (Math.floor(Date.now() / 600_000) !== this.sendWin) { this.sendWin = Math.floor(Date.now() / 600_000); this.sends.clear(); this.staleIgnored = 0; }
+    let total = 0; for (const n of this.sends.values()) total += n;
+    return { total, byKind: Object.fromEntries(this.sends), staleIgnored: this.staleIgnored };
+  }
+
+  private onCandidates(topic: string, candidates: Uint8Array[], fromStore = false, meta?: { tsMs: number; source: string }): boolean {
     const room = this.rooms.get(topic);
     if (!room) return false;
     // `candidates` are decode-alternatives of ONE message (single/double-b64/raw); the first
@@ -274,7 +301,7 @@ export class Sessions {
           if (this.unconfirmed.delete(envlp.event.id)) { this.saveUnconfirmed(); this.emit(); }
           this.ingest(room, envlp.event);
         }
-        else if (fromStore) { /* stale control frame from history: ignore */ }
+        else if (fromStore || isStale(meta)) { this.staleIgnored++; /* an old control frame (history, or older than 90 s by network time): answering it re-sends for nothing */ }
         else if (envlp && envlp.v === 2 && (envlp.t === "fp" || envlp.t === "ids" || envlp.t === "need")) this.onCatchup(room, envlp);
         // Legacy whole-log request. New peers mark theirs `rbsr` (their fingerprint round covers it) —
         // serving those too would bring back the re-broadcast flood between two new phones.
@@ -328,7 +355,7 @@ export class Sessions {
     this.emit();
   }
 
-  private async publish(room: Room, envObj: any) {
+  private async publish(room: Room, envObj: any, kind?: string) {
     // Deterministic nonce keyed on the immutable event id (ADR 0011) → re-sealing an event
     // is byte-identical, so the fleet store dedups retransmits. Ephemeral control frames
     // (SYNC_REQ) get a fresh per-send token so a new catch-up request is never collapsed.
@@ -337,6 +364,7 @@ export class Sessions {
         ? String(envObj.event.id)
         : `${envObj?.type ?? "ctrl"}|${this.deviceId}|${randSealToken()}`;
     const sealed = seal(room.sealId, sealId, utf8Bytes(JSON.stringify(envObj)), room.topic);
+    this.countSend(kind ?? (envObj?.v === 2 && typeof envObj?.t === "string" ? (envObj.t === "fp" && isRoot(envObj) ? "round" : envObj.t) : envObj?.type === "EVENT" ? "event" : String(envObj?.type ?? "ctrl")));
     await transport.publishSealed(room.topic, sealed);
   }
   private sendCatchup(room: Room) {
@@ -366,7 +394,7 @@ export class Sessions {
     }
     const serve = step.serve.filter((e) => room.served.fresh([e.id], now).length);
     for (let i = 0; i < serve.length; i++) {
-      this.publish(room, { v: 1, type: "EVENT", event: serve[i] }).catch(() => {});
+      this.publish(room, { v: 1, type: "EVENT", event: serve[i] }, "serve").catch(() => {});
       if ((i & 7) === 7) await new Promise((res) => setTimeout(res, 25));   // yield — never freeze the UI
     }
   }
@@ -385,7 +413,7 @@ export class Sessions {
     this.lastSeed.set(room.meta.topicHash, now);
     const log = room.log.slice();
     for (let i = 0; i < log.length; i++) {
-      this.publish(room, { v: 1, type: "EVENT", event: log[i] }).catch(() => {});
+      this.publish(room, { v: 1, type: "EVENT", event: log[i] }, "seed").catch(() => {});
       if ((i & 7) === 7) await new Promise((r) => setTimeout(r, 25)); // yield every 8 events — never freeze the UI
     }
   }
@@ -422,9 +450,9 @@ export class Sessions {
   // means it was buffered with no peer to relay to → keep it queued (retry later). mesh<0
   // (not yet measured) is the healthy startup default → treat as sent. The store-echo path
   // in onCandidates is an extra backstop that confirms even if this heuristic was wrong.
-  private async trySend(room: Room, event: any) {
+  private async trySend(room: Room, event: any, kind = "own") {
     try {
-      await this.publish(room, { v: 1, type: "EVENT", event });
+      await this.publish(room, { v: 1, type: "EVENT", event }, kind);
       if (transport.counters.mesh !== 0 && this.unconfirmed.delete(event.id)) { this.saveUnconfirmed(); this.emit(); }
     } catch { /* stays queued — retryUnpublished will resend when the mesh is up */ }
   }
@@ -438,7 +466,7 @@ export class Sessions {
     if (!this.started || this.unconfirmed.size === 0) return;
     for (const room of this.rooms.values())
       for (const e of room.log)
-        if (this.unconfirmed.has(e.id)) this.trySend(room, e);
+        if (this.unconfirmed.has(e.id)) this.trySend(room, e, "retry");
   }
   // Published = sent into a live mesh (or echoed back from the store). Not just "in our log".
   isPublished(evId: string): boolean { return !this.unconfirmed.has(evId); }

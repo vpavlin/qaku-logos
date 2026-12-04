@@ -257,7 +257,12 @@ function AppInner() {
         {error ? <Text style={s.error}>{error}</Text> : null}
         <SharedNodeStatus appName="QAKU" />
         <SyncLine status={status} show={showDiag} onToggle={() => setShowDiag((v) => !v)} topic="" />
-        <LoamDebug appName="QAKU" extra={() => ({ rooms: rooms.length, syncing: sessions.syncing ? "yes" : "no" })} />
+        <LoamDebug appName="QAKU" extra={() => {
+          // Every send costs one of the phone's RLN quota (100 / 10 min, all apps together).
+          const st = sessions.sendStats();
+          const kinds = Object.entries(st.byKind).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + ":" + n).join(" ") || "none";
+          return { rooms: rooms.length, syncing: sessions.syncing ? "yes" : "no", "sends this window": `${st.total} (${kinds})`, "old catch-up ignored": st.staleIgnored };
+        }} />
         {renderScanner(scanning, setScanning, onScanned)}
         {renderNameModal(nameModal, setNameModal, nameText, setNameText, saveName, sessions.myAddress, copy)}
       </SafeAreaView>
