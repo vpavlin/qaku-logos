@@ -108,6 +108,7 @@ function AppInner() {
   const [copied, setCopied] = useState("");
   const [adminModal, setAdminModal] = useState(false);
   const [adminInput, setAdminInput] = useState("");
+  const [scheduleModal, setScheduleModal] = useState(false);
   const [pollModal, setPollModal] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
@@ -233,10 +234,12 @@ function AppInner() {
             <TouchableOpacity key={r.topicHash} style={[s.roomCard, r.unread > 0 && s.roomCardUnread]} onPress={() => openRoom(r.topicHash)} onLongPress={() => confirmDelete(r)}>
               <View style={{ flex: 1 }}>
                 <Text style={[s.roomTitle, r.unread > 0 && { color: C.text }]} numberOfLines={1}>{r.title}</Text>
-                <Text style={s.roomSub}>{r.questions} question{r.questions === 1 ? "" : "s"}{r.owned ? "  ·  you host" : ""}</Text>
+                <Text style={s.roomSub}>{r.questions} question{r.questions === 1 ? "" : "s"}{r.owned ? "  ·  you host" : r.admin ? "  ·  you're an admin" : ""}</Text>
+                {(() => { const ph = roomPhase(r.topicHash); return <Text style={[s.roomPhase, { color: ph.color }]} numberOfLines={1}>{ph.text}</Text>; })()}
               </View>
               {sessions.isStarred(r.topicHash) ? <Text style={s.starMini}>★</Text> : null}
               {r.owned ? <View style={s.hostBadge}><Text style={s.hostBadgeT}>HOST</Text></View> : null}
+              {r.admin ? <View style={s.adminBadge}><Text style={s.adminBadgeT}>ADMIN</Text></View> : null}
               {r.unread > 0 ? <View style={s.unreadBadge}><Text style={s.unreadBadgeT}>{r.unread > 99 ? "99+" : r.unread}</Text></View> : null}
               <Text style={s.chev}>›</Text>
             </TouchableOpacity>
@@ -254,7 +257,12 @@ function AppInner() {
         {error ? <Text style={s.error}>{error}</Text> : null}
         <SharedNodeStatus appName="QAKU" />
         <SyncLine status={status} show={showDiag} onToggle={() => setShowDiag((v) => !v)} topic="" />
-        <LoamDebug appName="QAKU" extra={() => ({ rooms: rooms.length, syncing: sessions.syncing ? "yes" : "no" })} />
+        <LoamDebug appName="QAKU" extra={() => {
+          // Every send costs one of the phone's RLN quota (100 / 10 min, all apps together).
+          const st = sessions.sendStats();
+          const kinds = Object.entries(st.byKind).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + ":" + n).join(" ") || "none";
+          return { rooms: rooms.length, syncing: sessions.syncing ? "yes" : "no", "sends this window": `${st.total} (${kinds})`, "old catch-up ignored": st.staleIgnored };
+        }} />
         {renderScanner(scanning, setScanning, onScanned)}
         {renderNameModal(nameModal, setNameModal, nameText, setNameText, saveName, sessions.myAddress, copy)}
       </SafeAreaView>
@@ -268,6 +276,8 @@ function AppInner() {
   const nameOf = (a: string) => names[a] || shortAddr(a);
   const me = sessions.addressIn(openHash);              // our author address in THIS room (docs/adr/0001)
   const admin = (st.admins || []).indexOf(me) >= 0;
+  // Guests can upvote and vote only while the Q&A is open (the fold drops anything else anyway).
+  const canAct = admin || sessions.phase(openHash!) === "open";
   const answeredOf = (x: any) => (x.answers && x.answers.length > 0) || !!x.acceptedAnswerId;
   const visibleQ = allQ.filter((x: any) => !x.moderated);
   const filteredQ = filterBy === "unanswered" ? visibleQ.filter((x: any) => !answeredOf(x))
@@ -283,7 +293,7 @@ function AppInner() {
   const title = (st.session && st.session.title) || sessions.metaTitle(openHash) || "Q&A";
   const renderQ = (qq: any) => (
     <View key={qq.id} style={[s.qCard, qq.acceptedAnswerId && { borderColor: C.accent }, qq.moderated && { opacity: 0.55 }]}>
-      <TouchableOpacity style={s.upvote} onPress={() => sessions.upvote(openHash!, qq.id).catch(() => {})}>
+      <TouchableOpacity style={[s.upvote, !canAct && { opacity: 0.45 }]} disabled={!canAct} onPress={() => sessions.upvote(openHash!, qq.id).catch(() => {})}>
         <Text style={s.upvoteArrow}>▲</Text><Text style={s.upvoteN}>{qq.upvotes || 0}</Text>
       </TouchableOpacity>
       <View style={{ flex: 1 }}>
@@ -303,7 +313,7 @@ function AppInner() {
           const acc = qq.acceptedAnswerId === a.id;   // single source of truth (one accepted answer)
           return (
           <View key={a.id} style={s.answer}>
-            <TouchableOpacity style={s.ansUpvote} onPress={() => sessions.upvote(openHash!, a.id).catch(() => {})}>
+            <TouchableOpacity style={[s.ansUpvote, !canAct && { opacity: 0.45 }]} disabled={!canAct} onPress={() => sessions.upvote(openHash!, a.id).catch(() => {})}>
               <Text style={s.ansUpvoteArrow}>▲</Text><Text style={s.ansUpvoteN}>{a.upvotes || 0}</Text>
             </TouchableOpacity>
             <View style={{ flex: 1 }}>
@@ -367,7 +377,7 @@ function AppInner() {
           const lead = showResults && n > 0 && n === max;
           const mine = p.myVote === o.id;
           return (
-            <TouchableOpacity key={o.id} disabled={!p.active} activeOpacity={0.7} style={[s.pollOpt, mine && s.pollOptMine]} onPress={() => sessions.votePoll(openHash!, p.id, o.id).catch(() => {})}>
+            <TouchableOpacity key={o.id} disabled={!p.active || !canAct} activeOpacity={0.7} style={[s.pollOpt, mine && s.pollOptMine]} onPress={() => sessions.votePoll(openHash!, p.id, o.id).catch(() => {})}>
               {showResults ? <View style={[s.pollBar, { width: `${pct}%` }, lead && s.pollBarLead]} /> : null}
               <Text style={[s.pollOptT, lead && { color: C.primary, fontWeight: "800" }]} numberOfLines={2}>{mine ? "✓ " : ""}{o.title || "(untitled)"}</Text>
               {showResults ? <Text style={s.pollOptN}>{n} · {pct}%</Text> : null}
@@ -403,14 +413,14 @@ function AppInner() {
       {(sessions.myName || names[me]) ? null : <TouchableOpacity onPress={() => { setNameText(sessions.myName); setNameModal(true); }}><Text style={s.setNameHint}>Set a display name so people know who you are →</Text></TouchableOpacity>}
       {admin ? (
         <View style={s.adminBar}>
-          <TouchableOpacity style={[s.adminChip, !sessions.sessionOpen(openHash) && s.adminChipClosed]} onPress={() => sessions.setOpen(openHash!, !sessions.sessionOpen(openHash!)).catch(() => {})}>
-            <Text style={[s.adminChipT, !sessions.sessionOpen(openHash) && { color: C.danger }]}>{sessions.sessionOpen(openHash) ? "● Open — tap to close" : "○ Closed — tap to open"}</Text>
+          <TouchableOpacity style={[s.adminChip, !sessions.sessionOpen(openHash) && s.adminChipClosed]} onPress={() => setScheduleModal(true)}>
+            <Text style={[s.adminChipT, !sessions.sessionOpen(openHash) && { color: C.danger }]}>{phaseLabel(openHash, true)}</Text>
           </TouchableOpacity>
           <TouchableOpacity style={s.adminChip} onPress={() => { setAdminInput(""); setAdminModal(true); }}><Text style={s.adminChipT}>Admins ({sessions.adminsOf(openHash).length})</Text></TouchableOpacity>
           <TouchableOpacity style={s.adminChip} onPress={() => setPollModal(true)}><Text style={s.adminChipT}>+ Poll</Text></TouchableOpacity>
         </View>
-      ) : (!sessions.sessionOpen(openHash) ? <Text style={s.closedHint}>🔒 This Q&A is closed — new questions are disabled</Text> : null)}
-      {roomTab === "questions" && sessions.sessionOpen(openHash) ? (
+      ) : (!sessions.sessionOpen(openHash) ? <Text style={s.closedHint}>{phaseLabel(openHash, false)}</Text> : null)}
+      {roomTab === "questions" && (sessions.sessionOpen(openHash) || admin) ? (
         <View style={s.askRow}>
           <TextInput style={s.input} placeholder="Ask a question…" placeholderTextColor={C.muted} value={q} onChangeText={setQ} />
           <TouchableOpacity style={s.btnPrimary} onPress={() => { const v = q.trim(); if (v) sessions.ask(openHash, v).catch(() => {}); setQ(""); }}><Text style={s.btnPrimaryT}>Ask</Text></TouchableOpacity>
@@ -461,6 +471,7 @@ function AppInner() {
       {renderScanner(scanning, setScanning, onScanned)}
       {renderNameModal(nameModal, setNameModal, nameText, setNameText, saveName, sessions.myAddress, copy)}
       {renderAdminModal(adminModal, setAdminModal, openHash, adminInput, setAdminInput, copy)}
+      <ScheduleModal open={scheduleModal} onClose={() => setScheduleModal(false)} hash={openHash} />
       <PollModal open={pollModal} onClose={() => setPollModal(false)} hash={openHash} onCreated={() => setRoomTab("polls")} />
     </SafeAreaView>
   );
@@ -594,6 +605,76 @@ function renderAdminModal(open: boolean, setOpen: (v: boolean) => void, hash: st
   );
 }
 
+// When a room opens and closes (docs/adr/0002). Times are entered as local "YYYY-MM-DD HH:MM" or
+// just "HH:MM" (today); every phone works out open/closed from these and its own clock.
+const pad2 = (n: number) => String(n).padStart(2, "0");
+function fmtTime(ms: number, withDay = true): string {
+  if (!ms) return "";
+  const d = new Date(ms), t = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  const today = new Date().toDateString() === d.toDateString();
+  return withDay && !today ? `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${t}` : t;
+}
+function parseTime(s: string): number | null {
+  const v = s.trim(); if (!v) return 0;
+  const m = /^(?:(\d{4})-(\d{1,2})-(\d{1,2})\s+)?(\d{1,2}):(\d{2})$/.exec(v); if (!m) return null;
+  const now = new Date();
+  const d = m[1] ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : new Date(now.getFullYear(), now.getMonth(), now.getDate(), +m[4], +m[5]);
+  return isNaN(d.getTime()) || +m[4] > 23 || +m[5] > 59 ? null : d.getTime();
+}
+// One line for the room list: is it open, and when does it open / close.
+function roomPhase(h: string): { text: string; color: string } {
+  const p = sessions.phase(h), { opensAt, closesAt } = sessions.schedule(h);
+  const until = closesAt ? ` · until ${fmtTime(closesAt)}` : "";
+  if (p === "open") return { text: `● Open${until}`, color: C.accent };
+  if (p === "scheduled") return { text: `◷ Opens ${fmtTime(opensAt)}${until}`, color: C.primary };
+  if (p === "ended") return { text: `◼ Ended${closesAt ? ` ${fmtTime(closesAt)}` : ""}`, color: C.muted };
+  return { text: "○ Closed", color: C.muted };
+}
+function phaseLabel(h: string, admin: boolean): string {
+  const p = sessions.phase(h), { opensAt, closesAt } = sessions.schedule(h);
+  const until = closesAt ? ` · until ${fmtTime(closesAt)}` : "";
+  if (p === "open") return admin ? `● Open${until}` : "";
+  if (p === "scheduled") return `◷ Opens at ${fmtTime(opensAt)}${admin ? "" : " — questions open then"}`;
+  if (p === "ended") return admin ? "◼ Ended" : "◼ This Q&A has ended";
+  return admin ? "○ Closed" : "🔒 Closed by the organiser — new questions are disabled";
+}
+function ScheduleModal({ open, onClose, hash }: { open: boolean; onClose: () => void; hash: string }) {
+  const [opens, setOpens] = useState("");
+  const [closes, setCloses] = useState("");
+  const [err, setErr] = useState("");
+  React.useEffect(() => { if (open) { const sc = sessions.schedule(hash); setOpens(fmtTime(sc.opensAt)); setCloses(fmtTime(sc.closesAt)); setErr(""); } }, [open, hash]);
+  const p = sessions.phase(hash);
+  const apply = (patch: any) => { sessions.configure(hash, patch).catch(() => {}); onClose(); };
+  const save = () => {
+    const o = parseTime(opens), c = parseTime(closes);
+    if (o === null || c === null) { setErr("Use HH:MM, or YYYY-MM-DD HH:MM for another day."); return; }
+    if (o && c && c <= o) { setErr("It has to close after it opens."); return; }
+    apply({ opensAt: o, closesAt: c });
+  };
+  return (
+    <Modal visible={open} transparent animationType="fade" onRequestClose={onClose}>
+      <View style={s.modalWrap}><View style={s.modalCard}>
+        <Text style={s.modalTitle}>Open and close</Text>
+        <Text style={s.modalHint}>{phaseLabel(hash, true)}. Set times and the Q&A opens and closes by itself; nobody needs to be online then.</Text>
+        <View style={{ flexDirection: "row", gap: 8, marginTop: 6 }}>
+          {p === "open"
+            ? <TouchableOpacity style={[s.btnGhost, { flex: 1, minHeight: 44 }]} onPress={() => apply({ enabled: false })}><Text style={s.btnGhostT}>Close now</Text></TouchableOpacity>
+            : <TouchableOpacity style={[s.btnPrimary, { flex: 1, minHeight: 44 }]} onPress={() => { const sc = sessions.schedule(hash); apply({ enabled: true, opensAt: 0, ...(sc.closesAt && sc.closesAt <= Date.now() ? { closesAt: 0 } : {}) }); }}><Text style={s.btnPrimaryT}>Open now</Text></TouchableOpacity>}
+        </View>
+        <Text style={[s.addrLabel, { marginTop: 14 }]}>Opens at</Text>
+        <TextInput style={[s.modalInput, { marginTop: 6 }]} placeholder="14:30 (empty = no start time)" placeholderTextColor={C.muted} value={opens} onChangeText={setOpens} />
+        <Text style={[s.addrLabel, { marginTop: 12 }]}>Closes at</Text>
+        <TextInput style={[s.modalInput, { marginTop: 6 }]} placeholder="15:15 (empty = stays open)" placeholderTextColor={C.muted} value={closes} onChangeText={setCloses} />
+        {err ? <Text style={s.error}>{err}</Text> : null}
+        <View style={{ flexDirection: "row", gap: 8, marginTop: 14 }}>
+          <TouchableOpacity style={[s.btnGhost, { flex: 1, minHeight: 44 }]} onPress={onClose}><Text style={s.btnGhostT}>Cancel</Text></TouchableOpacity>
+          <TouchableOpacity style={[s.btnPrimary, { flex: 1, minHeight: 44 }]} onPress={save}><Text style={s.btnPrimaryT}>Save times</Text></TouchableOpacity>
+        </View>
+      </View></View>
+    </Modal>
+  );
+}
+
 // Owner/admin "Create poll" form: optional title, required question, >= 2 options
 // (add/remove), active-now switch and results visibility. A component (not a render
 // function) so the draft lives in its own state and survives the room's 3 s re-render.
@@ -689,6 +770,9 @@ const s = StyleSheet.create({
   roomSub: { color: C.muted, fontSize: 12, marginTop: 2 },
   hostBadge: { backgroundColor: C.primary, borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
   hostBadgeT: { color: C.primaryFg, fontSize: 10, fontWeight: "800" },
+  adminBadge: { borderColor: C.primary, borderWidth: 1, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1 },
+  adminBadgeT: { color: C.primary, fontSize: 10, fontWeight: "800" },
+  roomPhase: { fontSize: 12, marginTop: 2, fontWeight: "600" },
   chev: { color: C.muted, fontSize: 22 },
   createRow: { flexDirection: "row", gap: 8, marginTop: 8 },
   joinRow: { flexDirection: "row", gap: 8, marginTop: 8 },

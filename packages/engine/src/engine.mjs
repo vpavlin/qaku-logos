@@ -46,6 +46,9 @@ export function mergeEvents(...logs) {
 // as a non-string. Missing / null / wrong-typed => the default. Mirrors jget() in
 // qaku_engine.hpp so both engines see the same value for the same bytes.
 function str(v, def = "") { return typeof v === "string" ? v : def; }
+// A schedule time: whole milliseconds since 1970, 0 = none; anything else is ignored.
+// Same check as jtime() in qaku_engine.hpp.
+function timeOk(v) { return typeof v === "number" && Number.isSafeInteger(v) && v >= 0; }
 function bool(v, def) { return typeof v === "boolean" ? v : def; }
 // Poll options: an array of objects with a non-empty string id; anything else is dropped
 // (a non-array crashed the fold; an id-less option would soak up malformed votes).
@@ -59,6 +62,19 @@ export function clipName(s) { return [...str(s)].slice(0, NAME_MAX).join(""); }
 // predate the field) or "afterVote". Display-only - the tally is always folded.
 function resultsOf(v) { return v === "afterVote" ? "afterVote" : "always"; }
 function payloadOf(e) { return e.payload !== null && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {}; }
+
+/**
+ * What a session is doing at `now` (ms): "open" | "scheduled" (opens later) | "ended" (past
+ * closesAt) | "closed" (switched off by hand, which wins). Every device works this out from
+ * the signed settings and its own clock, so nothing has to be online at the start or the end.
+ * Same as qaku::sessionPhase.
+ */
+export function sessionPhase(session, now) {
+  if (!session || session.enabled === false) return "closed";
+  if (session.closesAt && now >= session.closesAt) return "ended";
+  if (session.opensAt && now < session.opensAt) return "scheduled";
+  return "open";
+}
 
 const ADMIN_EVENTS = new Set([EventType.ADMIN_ADD, EventType.ADMIN_REMOVE]);
 // Events only an owner/admin may author.
@@ -182,6 +198,42 @@ export function admitEvents(events, roomId = "") {
   return { admitted, owner, admins: [...admins], invites: pending, isSession };
 }
 
+// What a non-admin may only do while the room is OPEN: ask, edit/delete their question, upvote, vote.
+// (Answers and every other content event are admin-only already; profile.set is always fine.)
+const OPEN_ONLY_EVENTS = new Set([
+  EventType.QUESTION_ADD, EventType.QUESTION_EDIT, EventType.QUESTION_DELETE, EventType.UPVOTE, EventType.POLL_VOTE,
+]);
+
+/**
+ * Drop a non-admin's question / edit / upvote / vote made while the room was NOT open (scheduled,
+ * ended, or switched off) — judged at the event's own time against the settings in force at that
+ * point of the ordered log, so closing stops them, reopening accepts them again, and every device
+ * drops the same ones. A UI that hides the buttons is not enough: a phone with a stale view, or any
+ * other client, can still send them. Same as qaku::gateByPhase.
+ */
+export function gateByPhase(admitted, owner, admins) {
+  const staff = new Set(admins || []);
+  if (owner) staff.add(owner);
+  let s = null;
+  const out = [];
+  for (const e of admitted) {
+    const p = payloadOf(e);
+    if (e.type === EventType.SESSION_CREATE) {
+      if (!s) {
+        s = { enabled: true };
+        for (const k of ["opensAt", "closesAt"]) if (timeOk(p[k]) && p[k]) s[k] = p[k];
+      }
+    } else if (e.type === EventType.SESSION_CONFIG && s) {
+      if (typeof p.enabled === "boolean") s.enabled = p.enabled;
+      for (const k of ["opensAt", "closesAt"]) if (timeOk(p[k])) { if (p[k] === 0) delete s[k]; else s[k] = p[k]; }
+    } else if (s && OPEN_ONLY_EVENTS.has(e.type) && !staff.has(e.hlc.dev) && sessionPhase(s, e.hlc.wall) !== "open") {
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+
 /** Fold per-(target,voter) LWW upvote registers → Set<voter> of live upvoters per target. */
 function foldUpvotes(ordered) {
   // reg: targetId -> Map(voter -> {up, hlc})  (HLC-ordered fold ⇒ last write wins)
@@ -217,7 +269,7 @@ export function computeState(events, opts = {}) {
   const me = opts && typeof opts.me === "string" && opts.me ? opts.me : null;
   const roomId = opts && typeof opts.roomId === "string" ? opts.roomId : "";
   const admission = admitEvents(events, roomId);
-  const ordered = admission.admitted;
+  const ordered = gateByPhase(admission.admitted, admission.owner, admission.admins);
 
   let session = null; // {id, title, description, enabled, moderationEnabled}
   const questions = new Map(); // qid -> {..., deleted}
@@ -231,7 +283,10 @@ export function computeState(events, opts = {}) {
       case EventType.SESSION_CREATE:
         if (!session) session = {
           id: str(p.sessionId), title: str(p.title), description: str(p.description),
-          owner: e.hlc.dev, enabled: true, moderationEnabled: false, createdAt: e.hlc.wall,
+          owner: e.hlc.dev, enabled: true, moderationEnabled: bool(p.moderationEnabled, false), createdAt: e.hlc.wall,
+          // A planned session is created with its settings: one message instead of two.
+          ...(timeOk(p.opensAt) && p.opensAt ? { opensAt: p.opensAt } : {}),
+          ...(timeOk(p.closesAt) && p.closesAt ? { closesAt: p.closesAt } : {}),
         };
         break;
       case EventType.SESSION_CONFIG:
@@ -240,6 +295,8 @@ export function computeState(events, opts = {}) {
           if (typeof p.description === "string") session.description = p.description;
           if (typeof p.enabled === "boolean") session.enabled = p.enabled;
           if (typeof p.moderationEnabled === "boolean") session.moderationEnabled = p.moderationEnabled;
+          // Schedule (docs/adr/0002): the field is absent when there is none.
+          for (const k of ["opensAt", "closesAt"]) if (timeOk(p[k])) { if (p[k] === 0) delete session[k]; else session[k] = p[k]; }
         }
         break;
       case EventType.QUESTION_ADD: {

@@ -9,13 +9,14 @@
 import * as transport from "./loam-transport";
 import { deriveIdentity, topicFor, seal, open, newSecret, randToken as randSealToken, Identity as SealId } from "./crypto";
 import { encodeEvent } from "./wire";
-import { buildInitial, respond } from "./catchup";
+import { buildInitial, respond, isRoot } from "./catchup";
+import { Pacer, Recent } from "./pace";
 import { utf8Bytes, utf8Decode } from "./utf8";
 import { getDeviceId } from "./device";
 import { getIdentity, Identity, shortAddr } from "./identity";
 import * as Crypto from "expo-crypto";
 // @ts-ignore - shared reference implementation (metro resolves the relative .mjs)
-import { computeState } from "../../../packages/engine/src/engine.mjs";
+import { computeState, sessionPhase } from "../../../packages/engine/src/engine.mjs";
 // @ts-ignore
 import { Clock, ev } from "../../../packages/contract/src/index.mjs";
 // @ts-ignore
@@ -43,7 +44,8 @@ const REG_KEY = "qaku-rooms-v1";
 // idMode: "loam" = signed by Loam's identity for (qaku, topicHash); "device" (or missing, for
 // rooms from before identities) = this device's key. idAddress/idPub: the Loam identity.
 export type RoomMeta = { topicHash: string; secretHex: string; title: string; idMode?: "loam" | "device"; idAddress?: string; idPub?: string };
-type Room = { meta: RoomMeta; sealId: SealId; topic: string; log: any[]; ids: Set<string>; clock: any; addr: string; deleted?: boolean };
+type Room = { meta: RoomMeta; sealId: SealId; topic: string; log: any[]; ids: Set<string>; clock: any; addr: string; deleted?: boolean;
+  pace: Pacer; asked: Recent; served: Recent };   // when to open a catch-up round (loam-sync ADR 0021)
 
 // The shareable pairing artifact — same secret-in-URL model as OG qaku. A moderator invite
 // appends the one-time ticket key: qaku://join?s=<secret>&inv=<ticket key> (docs/adr/0001).
@@ -64,6 +66,21 @@ export function extractSecret(input: string): string { return parseJoinLink(inpu
 
 const LOAM_ADDR = /^0x[0-9a-f]{40}$/;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// A control frame (catch-up round, ids, need, legacy SYNC_REQ) that is history: through Loam the store
+// pull arrives on the live path, so it is told by its meta — source "history", or a network timestamp
+// older than 90 s (the network's, not the sender's: a sender can't make an old frame look new). Events
+// from history still fold; only control frames are skipped. No meta (an older Loam) = treat as live.
+const STALE_CTRL_MS = 90_000;
+// Catch-up rounds under RLN: one message per room per round, from one quota shared by every app on the
+// phone. History already comes from the store pull on connect (a query, free), so rounds only need to
+// find what a live peer has that the store doesn't: start at 60 s (not 15 s) and double to 10 min idle.
+const QAKU_PACE = { minMs: 60_000, activeMs: 60_000, emptyMs: 120_000, maxMs: 600_000 };
+function isStale(meta?: { tsMs: number; source: string }): boolean {
+  if (!meta) return false;
+  if (meta.source === "history") return true;
+  return meta.tsMs > 0 && Date.now() - meta.tsMs > STALE_CTRL_MS;
+}
 
 export class Sessions {
   private rooms = new Map<string, Room>();   // topic -> Room
@@ -127,7 +144,7 @@ export class Sessions {
     const sealId = deriveIdentity(fromHex(meta.secretHex));
     const topic = topicFor(sealId);
     const addr = meta.idMode === "loam" && meta.idAddress ? meta.idAddress : this.myAddress;
-    return { meta: { ...meta, topicHash: topic.split("/")[3] || meta.topicHash }, sealId, topic, log: [], ids: new Set(), clock: new Clock(addr), addr };
+    return { meta: { ...meta, topicHash: topic.split("/")[3] || meta.topicHash }, sealId, topic, log: [], ids: new Set(), clock: new Clock(addr), addr, pace: new Pacer(QAKU_PACE), asked: new Recent(), served: new Recent() };
   }
 
   // Bind a NEW room to an identity (docs/adr/0001), once. Loam holds a root → the Loam identity
@@ -201,22 +218,21 @@ export class Sessions {
 
   private async connect(onStatus?: (s: string) => void) {
     try {
-      await transport.start({ deviceId: this.deviceId, topics: [...this.rooms.keys()], onStatus, onReceive: (t, c) => this.onCandidates(t, c) });
+      await transport.start({ deviceId: this.deviceId, topics: [...this.rooms.keys()], onStatus, onReceive: (t, c, meta) => this.onCandidates(t, c, false, meta) });
       this.started = true;
       this.connectedAt = Date.now();
       this.emit();
       this.markSyncing(8000);   // initial catch-up window
       await transport.join([...this.rooms.keys()]).catch(() => {}); // catch rooms added during bring-up
-      // Catch-up rounds — retried to beat a still-forming mesh (a dropped first SYNC_REQ
-      // is how offline-posted questions got missed).
-      this.resync();
-      setTimeout(() => { this.lastResync = 0; this.resync(); }, 9000);
-      setTimeout(() => { this.lastResync = 0; this.resync(); }, 24000);
-      // Periodic range-based catch-up (RBSR, same protocol as qaku_core >= 0.1.19): each round sends
-      // one small fingerprint per room, and only the events a peer is actually missing move. This
-      // replaced a 60 s re-broadcast of every room's whole log, which saturated Bluetooth links.
+      // One round per room now; after that each room's Pacer decides (loam-sync ADR 0021): frequent
+      // while something happens or a peer disagrees, down to one per 10 min while idle. Under RLN
+      // every message comes out of one budget per phone, and a fixed 30 s round per room spent it.
+      this.resync(true);
       if (this.seedTimer) clearInterval(this.seedTimer);
-      this.seedTimer = setInterval(() => { for (const room of this.rooms.values()) this.sendCatchup(room); }, 30000);
+      this.seedTimer = setInterval(() => {
+        const now = Date.now();
+        for (const room of this.rooms.values()) if (room.pace.due(now, room.log.length === 0)) this.sendCatchup(room);
+      }, 5000);
       this.connectRetryMs = 15000;
     } catch (e: any) {
       // Local-first: posts keep working offline, so never give up on the connection — retry in the
@@ -230,7 +246,8 @@ export class Sessions {
   private connectRetryMs = 15000;
 
   private syncRoom(room: Room) {
-    this.sendSyncReq(room).catch(() => {});                 // RBSR round (+ legacy request for old peers)
+    this.sendCatchup(room);
+    room.pace.reset(Date.now());
     transport.storeSync((t, cands) => this.onCandidates(t, cands, true)).then(() => this.emit()).catch(() => {});
   }
 
@@ -248,7 +265,12 @@ export class Sessions {
     // PULL only (ask peers to re-serve). Pushing our whole log (seed) is handled by the
     // 60s seed timer + replies to incoming SYNC_REQ — keeping resync light so the 30s bg
     // loop and pull-to-refresh don't seal the whole log and jank the UI.
-    for (const room of this.rooms.values()) this.sendSyncReq(room).catch(() => {});
+    // Rounds cost RLN quota (one message per room). The keep-alive (every 60 s) and app-foreground call
+    // this too, and used to send a round in EVERY room and reset every Pacer to its fastest interval each
+    // time: ~9 sends a minute with 9 rooms, the phone's whole quota. Now only a forced resync (connect,
+    // pull-to-refresh) resets the Pacers, and the round itself comes from the Pacer (within 7.5–15 s),
+    // not from here. The store pull below costs nothing (a query, not a publish).
+    if (force) for (const room of this.rooms.values()) room.pace.reset(now);
     this.retryUnpublished();   // re-send anything still queued; storeSync below will confirm it
     try { await transport.storeSync((t, cands) => this.onCandidates(t, cands, true)); this.emit(); } catch { /* */ }
   }
@@ -256,7 +278,23 @@ export class Sessions {
   // Route an inbound payload to the room owning that topic; open with the room key; fold.
   // fromStore: replayed from the fleet store's history. Only events count there; old catch-up control
   // frames (fingerprints, requests) are stale and answering them would re-send events for nothing.
-  private onCandidates(topic: string, candidates: Uint8Array[], fromStore = false): boolean {
+  // Sends per kind in the current RLN window (10 min): every send costs one message of the phone's
+  // shared RLN quota (100 per window, all apps together). Shown in the Loam debug panel.
+  private sendWin = 0;
+  private sends = new Map<string, number>();
+  private staleIgnored = 0;
+  private countSend(kind: string) {
+    const w = Math.floor(Date.now() / 600_000);
+    if (w !== this.sendWin) { this.sendWin = w; this.sends.clear(); this.staleIgnored = 0; }
+    this.sends.set(kind, (this.sends.get(kind) ?? 0) + 1);
+  }
+  sendStats(): { total: number; byKind: Record<string, number>; staleIgnored: number } {
+    if (Math.floor(Date.now() / 600_000) !== this.sendWin) { this.sendWin = Math.floor(Date.now() / 600_000); this.sends.clear(); this.staleIgnored = 0; }
+    let total = 0; for (const n of this.sends.values()) total += n;
+    return { total, byKind: Object.fromEntries(this.sends), staleIgnored: this.staleIgnored };
+  }
+
+  private onCandidates(topic: string, candidates: Uint8Array[], fromStore = false, meta?: { tsMs: number; source: string }): boolean {
     const room = this.rooms.get(topic);
     if (!room) return false;
     // `candidates` are decode-alternatives of ONE message (single/double-b64/raw); the first
@@ -272,7 +310,7 @@ export class Sessions {
           if (this.unconfirmed.delete(envlp.event.id)) { this.saveUnconfirmed(); this.emit(); }
           this.ingest(room, envlp.event);
         }
-        else if (fromStore) { /* stale control frame from history: ignore */ }
+        else if (fromStore || isStale(meta)) { this.staleIgnored++; /* an old control frame (history, or older than 90 s by network time): answering it re-sends for nothing */ }
         else if (envlp && envlp.v === 2 && (envlp.t === "fp" || envlp.t === "ids" || envlp.t === "need")) this.onCatchup(room, envlp);
         // Legacy whole-log request. New peers mark theirs `rbsr` (their fingerprint round covers it) —
         // serving those too would bring back the re-broadcast flood between two new phones.
@@ -298,6 +336,7 @@ export class Sessions {
     if (room.ids.has(event.id)) return;
     room.log = [...room.log, event];
     room.ids.add(event.id);
+    room.pace.changed(Date.now());
     try { room.clock.receive(event.hlc); } catch { /* */ }
     this.scheduleSave(room);   // durable — survives reload without needing a peer
     if (this.syncing) this.markSyncing(2500);   // events flowing — keep "syncing" until quiet
@@ -325,7 +364,7 @@ export class Sessions {
     this.emit();
   }
 
-  private async publish(room: Room, envObj: any) {
+  private async publish(room: Room, envObj: any, kind?: string) {
     // Deterministic nonce keyed on the immutable event id (ADR 0011) → re-sealing an event
     // is byte-identical, so the fleet store dedups retransmits. Ephemeral control frames
     // (SYNC_REQ) get a fresh per-send token so a new catch-up request is never collapsed.
@@ -334,35 +373,37 @@ export class Sessions {
         ? String(envObj.event.id)
         : `${envObj?.type ?? "ctrl"}|${this.deviceId}|${randSealToken()}`;
     const sealed = seal(room.sealId, sealId, utf8Bytes(JSON.stringify(envObj)), room.topic);
+    this.countSend(kind ?? (envObj?.v === 2 && typeof envObj?.t === "string" ? (envObj.t === "fp" && isRoot(envObj) ? "round" : envObj.t) : envObj?.type === "EVENT" ? "event" : String(envObj?.type ?? "ctrl")));
     await transport.publishSealed(room.topic, sealed);
-  }
-  // A catch-up round: an RBSR fingerprint (new peers + qaku_core >= 0.1.19), plus a legacy SYNC_REQ
-  // so older phones / desktops still serve us their logs. The `rbsr` flag tells new peers to ignore it.
-  private async sendSyncReq(room: Room) {
-    this.sendCatchup(room);
-    await this.publish(room, { v: 1, type: "SYNC_REQ", from: this.deviceId, rbsr: 1 }).catch(() => {});
   }
   private sendCatchup(room: Room) {
     this.publish(room, buildInitial(room.log, this.deviceId)).catch(() => {});
   }
   // RBSR step: answer a peer's fp/ids/need with narrower ranges, and send exactly the events it lacks.
-  // At most one answer per (room, peer) per 10 s. Through Loam, store history arrives like live
-  // messages, so replayed old catch-up frames can't be told apart — this caps them to a trickle.
-  // Live rounds are 30 s apart, so a genuine exchange is never throttled.
+  // At most one answer to a peer's round-opening fp per (room, peer) per 10 s: through Loam, store
+  // history arrives like live messages, so replayed old rounds can't be told apart. Sub-range fps
+  // continue a live exchange and are never throttled (that stalled big catch-ups).
   private lastCatchup = new Map<string, number>();
   private async onCatchup(room: Room, msg: any) {
     if (!msg || msg.from === this.deviceId) return;   // our own message echoed back
-    if (msg.t === "fp") {   // only the round-opening fingerprint; ids/need continue a live exchange
+    const now = Date.now();
+    const root = isRoot(msg);
+    if (root) {
       const k = room.meta.topicHash + "|" + String(msg.from);
-      const now = Date.now();
       if (now - (this.lastCatchup.get(k) || 0) < 10000) return;
       this.lastCatchup.set(k, now);
     }
     let step;
     try { step = respond(room.log, msg, this.deviceId); } catch { return; }
-    for (const r of step.replies) this.publish(room, r).catch(() => {});
-    for (let i = 0; i < step.serve.length; i++) {
-      this.publish(room, { v: 1, type: "EVENT", event: step.serve[i] }).catch(() => {});
+    if (root) { if (step.replies.length || step.serve.length) room.pace.heardDifferent(msg, now); else room.pace.heardSame(); }
+    for (const r of step.replies) {
+      // Several holders may answer one round: ask for each event once.
+      if (r.t === "need") { r.ids = room.asked.fresh(r.ids, now); if (!r.ids.length) continue; }
+      this.publish(room, r).catch(() => {});
+    }
+    const serve = step.serve.filter((e) => room.served.fresh([e.id], now).length);
+    for (let i = 0; i < serve.length; i++) {
+      this.publish(room, { v: 1, type: "EVENT", event: serve[i] }, "serve").catch(() => {});
       if ((i & 7) === 7) await new Promise((res) => setTimeout(res, 25));   // yield — never freeze the UI
     }
   }
@@ -381,7 +422,7 @@ export class Sessions {
     this.lastSeed.set(room.meta.topicHash, now);
     const log = room.log.slice();
     for (let i = 0; i < log.length; i++) {
-      this.publish(room, { v: 1, type: "EVENT", event: log[i] }).catch(() => {});
+      this.publish(room, { v: 1, type: "EVENT", event: log[i] }, "seed").catch(() => {});
       if ((i & 7) === 7) await new Promise((r) => setTimeout(r, 25)); // yield every 8 events — never freeze the UI
     }
   }
@@ -418,9 +459,9 @@ export class Sessions {
   // means it was buffered with no peer to relay to → keep it queued (retry later). mesh<0
   // (not yet measured) is the healthy startup default → treat as sent. The store-echo path
   // in onCandidates is an extra backstop that confirms even if this heuristic was wrong.
-  private async trySend(room: Room, event: any) {
+  private async trySend(room: Room, event: any, kind = "own") {
     try {
-      await this.publish(room, { v: 1, type: "EVENT", event });
+      await this.publish(room, { v: 1, type: "EVENT", event }, kind);
       if (transport.counters.mesh !== 0 && this.unconfirmed.delete(event.id)) { this.saveUnconfirmed(); this.emit(); }
     } catch { /* stays queued — retryUnpublished will resend when the mesh is up */ }
   }
@@ -434,7 +475,7 @@ export class Sessions {
     if (!this.started || this.unconfirmed.size === 0) return;
     for (const room of this.rooms.values())
       for (const e of room.log)
-        if (this.unconfirmed.has(e.id)) this.trySend(room, e);
+        if (this.unconfirmed.has(e.id)) this.trySend(room, e, "retry");
   }
   // Published = sent into a live mesh (or echoed back from the store). Not just "in our log".
   isPublished(evId: string): boolean { return !this.unconfirmed.has(evId); }
@@ -569,7 +610,13 @@ export class Sessions {
     this.emit();
   }
 
-  ask(h: string, content: string) { const r = this.byHash.get(h); return r ? this.append(r, "questionAdd", { questionId: rid(), content }) : Promise.resolve(); }
+  // Guests can ask only while the room is open (ADR 0002); owner and admins can prepare questions.
+  ask(h: string, content: string) {
+    const r = this.byHash.get(h); if (!r) return Promise.resolve();
+    const p = this.phase(h);
+    if (p !== "open" && !this.isAdmin(h)) return Promise.reject(new Error(p === "scheduled" ? "This Q&A hasn't opened yet" : "This Q&A is closed"));
+    return this.append(r, "questionAdd", { questionId: rid(), content });
+  }
   upvote(h: string, targetId: string, up = true) { const r = this.byHash.get(h); return r ? this.append(r, "upvote", { targetId, up }) : Promise.resolve(); }
   postAnswer(h: string, questionId: string, content: string) { const r = this.byHash.get(h); return r ? this.append(r, "answerPost", { answerId: rid(), questionId, content, author: r.addr }) : Promise.resolve(); }
   acceptAnswer(h: string, questionId: string, answerId: string, accepted = true) { const r = this.byHash.get(h); return r ? this.append(r, "answerAccept", { questionId, answerId, accepted }) : Promise.resolve(); }
@@ -595,7 +642,14 @@ export class Sessions {
   isOwner(h: string): boolean { const r = this.byHash.get(h); return !!r && this.state(h).owner === r.addr; }
   ownerOf(h: string): string { return this.state(h).owner || ""; }
   adminsOf(h: string): string[] { return this.state(h).admins || []; }
-  sessionOpen(h: string): boolean { const st = this.state(h); return !st.session || st.session.enabled !== false; }
+  sessionOpen(h: string): boolean { return this.phase(h) === "open"; }
+  // "open" | "scheduled" | "ended" | "closed", from the signed settings and this phone's clock (ADR 0002).
+  phase(h: string, now = Date.now()): string { const st = this.state(h); return st.session ? sessionPhase(st.session, now) : "open"; }
+  schedule(h: string): { opensAt: number; closesAt: number } { const s = this.state(h).session || {}; return { opensAt: s.opensAt || 0, closesAt: s.closesAt || 0 }; }
+  // Owner/admin: any of title, description, enabled, moderationEnabled, opensAt, closesAt (0 clears a time).
+  configure(h: string, patch: { title?: string; description?: string; enabled?: boolean; moderationEnabled?: boolean; opensAt?: number; closesAt?: number }) {
+    const r = this.byHash.get(h); return r ? this.append(r, "sessionConfig", patch) : Promise.resolve();
+  }
 
   // Memoized fold: the log is append-only, so its length is a reliable "changed" key.
   // Without this, computeState ran on every render (3s tick + every emit) for a big log,
@@ -631,12 +685,12 @@ export class Sessions {
   }
 
   // Room list for the home screen: title + question count + open/closed.
-  list(): { topicHash: string; title: string; questions: number; owned: boolean; unread: number }[] {
+  list(): { topicHash: string; title: string; questions: number; owned: boolean; admin: boolean; unread: number }[] {
     return [...this.byHash.values()].map((r) => {
       const st = this.state(r.meta.topicHash);
       const qs = st.questions || [];
       const seen = this.seenTs.get(r.meta.topicHash) || 0;
-      return { topicHash: r.meta.topicHash, title: (st.session && st.session.title) || r.meta.title, questions: qs.length, owned: st.owner === r.addr, unread: qs.filter((q: any) => q.ts > seen).length };
+      return { topicHash: r.meta.topicHash, title: (st.session && st.session.title) || r.meta.title, questions: qs.length, owned: st.owner === r.addr, admin: st.owner !== r.addr && (st.admins || []).indexOf(r.addr) >= 0, unread: qs.filter((q: any) => q.ts > seen).length };
     });
   }
 }

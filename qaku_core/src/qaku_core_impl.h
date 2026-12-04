@@ -33,6 +33,8 @@ class QTimer;
 #include "overlay_server.h"
 #include "logos_module_context.h"
 #include "qaku_engine.hpp"
+#include "logos_sync/catchup.hpp"
+#include "logos_sync/pace.hpp"
 #include "qaku_crypto.hpp"
 #include "qaku_identity.hpp"
 #include "qaku_wire_std.hpp"
@@ -54,11 +56,19 @@ public:
     // --- multi-session lifecycle ---
     std::string createSession(std::string title, std::string description);
     std::string joinSession(std::string secretHex);
+    // Several links or codes at once (one per line or separated by spaces): a moderator or a hub
+    // joining a whole day. Returns {ok, joined, failed}; the selected session stays selected.
+    std::string joinLinks(std::string text);
+    // Plan a day: {"rooms":[{"title","description","opensAt","closesAt"}], "moderatorLinks":bool,
+    // "moderationEnabled":bool}. Times are ms since 1970 (0 or absent = none). Nothing is created unless
+    // every row is valid. Returns {ok, rooms:[{id,title,shareUri,inviteLink}]}; invite links are shown once.
+    std::string createSessions(std::string planJson);
     std::string switchSession(std::string id);
     std::string deleteSession(std::string id);
     std::string listSessions();
 
     // --- current-session config / admins ---
+    // Any of {"title","description","enabled","moderationEnabled","opensAt","closesAt"} (docs/adr/0002).
     std::string setConfig(std::string patchJson);
     std::string addAdmin(std::string memberId, std::string name);
     std::string removeAdmin(std::string memberId);
@@ -144,6 +154,10 @@ private:
         // Our events waiting for a Loam signature, in authoring order (persisted in outbox.json).
         std::vector<qaku::Event> outbox;
         std::map<std::string, std::string> claimKeys;   // outbox member.claim id -> ticket key hex
+        // When to open a catch-up round, and events asked for / served a moment ago (loam-sync ADR 0021).
+        logos_sync::catchup::Pacer pace;
+        logos_sync::catchup::Recent asked, served;
+        long long paceResetMs = 0;
         bool signing = false;           // one hdIdentity/hdSign in flight for this session
         std::string inviteLink;         // the invite link made last (shown once, never persisted)
     };
@@ -170,6 +184,8 @@ private:
     void scheduleFlush(Session& s);
     void flushDirty();
     std::string adminGuard();
+    std::string guestPhaseGuard();   // guests: only while the Q&A is open
+
     void publishState();
     void setStatus(const std::string& s);
 
@@ -196,7 +212,9 @@ private:
     bool openAndPush(Session& s, const std::string& sealed);
     void sealAndSend(Session& s, const qaku::Event& e);
     void sealAndSendJson(Session& s, const nlohmann::json& msg);   // seal+send a control frame (RBSR fp/ids/need) with an ephemeral nonce
-    void catchupRound();                                            // RBSR: publish a bounded fp per session so a peer reconciles the exact delta
+    void catchupRound(Session& s);                                  // RBSR: publish a bounded fp so a peer reconciles the exact delta
+    void paceReset(Session& s);                                     // rounds are frequent again (joined, connected, selected)
+    std::string applyInvite(Session& s);                            // push a member.invite, return its one-time link
     bool deliverySend(const std::string& topic, const std::string& sealedB64);   // true iff dispatched to the channel
     void applySecret(Session& s, const qaku::Bytes& secret, bool persist);
 
@@ -259,6 +277,7 @@ private:
     // Anti-storm throttles (ms since epoch of the last full-log re-serve). The
     // periodic hub resync and on-demand SYNC_REQ both re-broadcast the whole log;
     // without gating they amplified into a shard flood.
-    int64_t m_lastPeriodicReserveMs = 0;   // periodic (hub tick) — 60s min gap
+    int64_t m_lastPeriodicReserveMs = 0;   // resync() from the view or CLI: 10 s min gap
+    int m_tick = 0;                        // 5 s timer ticks
     int64_t m_lastSyncReserveMs = 0;       // SYNC_REQ driven — 3s min gap (still responsive)
 };
