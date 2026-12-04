@@ -72,6 +72,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // older than 90 s (the network's, not the sender's: a sender can't make an old frame look new). Events
 // from history still fold; only control frames are skipped. No meta (an older Loam) = treat as live.
 const STALE_CTRL_MS = 90_000;
+// Catch-up rounds under RLN: one message per room per round, from one quota shared by every app on the
+// phone. History already comes from the store pull on connect (a query, free), so rounds only need to
+// find what a live peer has that the store doesn't: start at 60 s (not 15 s) and double to 10 min idle.
+const QAKU_PACE = { minMs: 60_000, activeMs: 60_000, emptyMs: 120_000, maxMs: 600_000 };
 function isStale(meta?: { tsMs: number; source: string }): boolean {
   if (!meta) return false;
   if (meta.source === "history") return true;
@@ -140,7 +144,7 @@ export class Sessions {
     const sealId = deriveIdentity(fromHex(meta.secretHex));
     const topic = topicFor(sealId);
     const addr = meta.idMode === "loam" && meta.idAddress ? meta.idAddress : this.myAddress;
-    return { meta: { ...meta, topicHash: topic.split("/")[3] || meta.topicHash }, sealId, topic, log: [], ids: new Set(), clock: new Clock(addr), addr, pace: new Pacer(), asked: new Recent(), served: new Recent() };
+    return { meta: { ...meta, topicHash: topic.split("/")[3] || meta.topicHash }, sealId, topic, log: [], ids: new Set(), clock: new Clock(addr), addr, pace: new Pacer(QAKU_PACE), asked: new Recent(), served: new Recent() };
   }
 
   // Bind a NEW room to an identity (docs/adr/0001), once. Loam holds a root → the Loam identity
@@ -223,7 +227,7 @@ export class Sessions {
       // One round per room now; after that each room's Pacer decides (loam-sync ADR 0021): frequent
       // while something happens or a peer disagrees, down to one per 10 min while idle. Under RLN
       // every message comes out of one budget per phone, and a fixed 30 s round per room spent it.
-      this.resync();
+      this.resync(true);
       if (this.seedTimer) clearInterval(this.seedTimer);
       this.seedTimer = setInterval(() => {
         const now = Date.now();
@@ -261,7 +265,12 @@ export class Sessions {
     // PULL only (ask peers to re-serve). Pushing our whole log (seed) is handled by the
     // 60s seed timer + replies to incoming SYNC_REQ — keeping resync light so the 30s bg
     // loop and pull-to-refresh don't seal the whole log and jank the UI.
-    for (const room of this.rooms.values()) { this.sendCatchup(room); room.pace.reset(now); }
+    // Rounds cost RLN quota (one message per room). The keep-alive (every 60 s) and app-foreground call
+    // this too, and used to send a round in EVERY room and reset every Pacer to its fastest interval each
+    // time: ~9 sends a minute with 9 rooms, the phone's whole quota. Now only a forced resync (connect,
+    // pull-to-refresh) resets the Pacers, and the round itself comes from the Pacer (within 7.5–15 s),
+    // not from here. The store pull below costs nothing (a query, not a publish).
+    if (force) for (const room of this.rooms.values()) room.pace.reset(now);
     this.retryUnpublished();   // re-send anything still queued; storeSync below will confirm it
     try { await transport.storeSync((t, cands) => this.onCandidates(t, cands, true)); this.emit(); } catch { /* */ }
   }
