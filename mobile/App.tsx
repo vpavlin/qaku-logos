@@ -234,10 +234,12 @@ function AppInner() {
             <TouchableOpacity key={r.topicHash} style={[s.roomCard, r.unread > 0 && s.roomCardUnread]} onPress={() => openRoom(r.topicHash)} onLongPress={() => confirmDelete(r)}>
               <View style={{ flex: 1 }}>
                 <Text style={[s.roomTitle, r.unread > 0 && { color: C.text }]} numberOfLines={1}>{r.title}</Text>
-                <Text style={s.roomSub}>{r.questions} question{r.questions === 1 ? "" : "s"}{r.owned ? "  ·  you host" : ""}</Text>
+                <Text style={s.roomSub}>{r.questions} question{r.questions === 1 ? "" : "s"}{r.owned ? "  ·  you host" : r.admin ? "  ·  you're an admin" : ""}</Text>
+                {(() => { const ph = roomPhase(r.topicHash); return <Text style={[s.roomPhase, { color: ph.color }]} numberOfLines={1}>{ph.text}</Text>; })()}
               </View>
               {sessions.isStarred(r.topicHash) ? <Text style={s.starMini}>★</Text> : null}
               {r.owned ? <View style={s.hostBadge}><Text style={s.hostBadgeT}>HOST</Text></View> : null}
+              {r.admin ? <View style={s.adminBadge}><Text style={s.adminBadgeT}>ADMIN</Text></View> : null}
               {r.unread > 0 ? <View style={s.unreadBadge}><Text style={s.unreadBadgeT}>{r.unread > 99 ? "99+" : r.unread}</Text></View> : null}
               <Text style={s.chev}>›</Text>
             </TouchableOpacity>
@@ -612,6 +614,15 @@ function parseTime(s: string): number | null {
   const d = m[1] ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : new Date(now.getFullYear(), now.getMonth(), now.getDate(), +m[4], +m[5]);
   return isNaN(d.getTime()) || +m[4] > 23 || +m[5] > 59 ? null : d.getTime();
 }
+// One line for the room list: is it open, and when does it open / close.
+function roomPhase(h: string): { text: string; color: string } {
+  const p = sessions.phase(h), { opensAt, closesAt } = sessions.schedule(h);
+  const until = closesAt ? ` · until ${fmtTime(closesAt)}` : "";
+  if (p === "open") return { text: `● Open${until}`, color: C.accent };
+  if (p === "scheduled") return { text: `◷ Opens ${fmtTime(opensAt)}${until}`, color: C.primary };
+  if (p === "ended") return { text: `◼ Ended${closesAt ? ` ${fmtTime(closesAt)}` : ""}`, color: C.muted };
+  return { text: "○ Closed", color: C.muted };
+}
 function phaseLabel(h: string, admin: boolean): string {
   const p = sessions.phase(h), { opensAt, closesAt } = sessions.schedule(h);
   const until = closesAt ? ` · until ${fmtTime(closesAt)}` : "";
@@ -752,6 +763,9 @@ const s = StyleSheet.create({
   roomSub: { color: C.muted, fontSize: 12, marginTop: 2 },
   hostBadge: { backgroundColor: C.primary, borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
   hostBadgeT: { color: C.primaryFg, fontSize: 10, fontWeight: "800" },
+  adminBadge: { borderColor: C.primary, borderWidth: 1, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1 },
+  adminBadgeT: { color: C.primary, fontSize: 10, fontWeight: "800" },
+  roomPhase: { fontSize: 12, marginTop: 2, fontWeight: "600" },
   chev: { color: C.muted, fontSize: 22 },
   createRow: { flexDirection: "row", gap: 8, marginTop: 8 },
   joinRow: { flexDirection: "row", gap: 8, marginTop: 8 },

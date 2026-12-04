@@ -648,12 +648,12 @@ export class Sessions {
   }
 
   // Room list for the home screen: title + question count + open/closed.
-  list(): { topicHash: string; title: string; questions: number; owned: boolean; unread: number }[] {
+  list(): { topicHash: string; title: string; questions: number; owned: boolean; admin: boolean; unread: number }[] {
     return [...this.byHash.values()].map((r) => {
       const st = this.state(r.meta.topicHash);
       const qs = st.questions || [];
       const seen = this.seenTs.get(r.meta.topicHash) || 0;
-      return { topicHash: r.meta.topicHash, title: (st.session && st.session.title) || r.meta.title, questions: qs.length, owned: st.owner === r.addr, unread: qs.filter((q: any) => q.ts > seen).length };
+      return { topicHash: r.meta.topicHash, title: (st.session && st.session.title) || r.meta.title, questions: qs.length, owned: st.owner === r.addr, admin: st.owner !== r.addr && (st.admins || []).indexOf(r.addr) >= 0, unread: qs.filter((q: any) => q.ts > seen).length };
     });
   }
 }
