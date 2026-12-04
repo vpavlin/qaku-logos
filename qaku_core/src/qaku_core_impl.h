@@ -184,6 +184,8 @@ private:
     void scheduleFlush(Session& s);
     void flushDirty();
     std::string adminGuard();
+    std::string guestPhaseGuard();   // guests: only while the Q&A is open
+
     void publishState();
     void setStatus(const std::string& s);
 

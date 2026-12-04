@@ -1174,33 +1174,40 @@ std::string QakuCoreImpl::revokeInvite(std::string ticket) {
 }
 
 // --- questions ---
+// Guests can't ask, edit, upvote or vote before it opens, after it ends or while it's switched off;
+// owner and admins can. "" = allowed. Every device's fold also drops such events (gateByPhase), so
+// this only spares the guest a message nobody will count.
+std::string QakuCoreImpl::guestPhaseGuard() {
+    const json f = foldOf(cur());
+    const std::string phase = f.contains("session") && f["session"].is_object() ? qaku::sessionPhase(f["session"], nowMs()) : "open";
+    if (phase == "open" || adminGuard().empty()) return std::string();
+    return phase == "scheduled" ? "{\"error\":\"this Q&A hasn't opened yet\"}" : "{\"error\":\"this Q&A is closed\"}";
+}
 std::string QakuCoreImpl::addQuestion(std::string content) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
     if (trim(content).empty()) return "{\"error\":\"the question is empty\"}";
-    {
-        // Guests can't ask before it opens or after it ends; owner and admins can prepare questions.
-        const json f = foldOf(cur());
-        const std::string phase = f.contains("session") && f["session"].is_object() ? qaku::sessionPhase(f["session"], nowMs()) : "open";
-        if (phase != "open" && !adminGuard().empty())
-            return phase == "scheduled" ? "{\"error\":\"this Q&A hasn't opened yet\"}" : "{\"error\":\"this Q&A is closed\"}";
-    }
+    { const std::string g = guestPhaseGuard(); if (!g.empty()) return g; }
     qaku::Bytes r(6); RAND_bytes(r.data(), 6);
     pushEvent(cur(), mkEvent(qaku::T::QUESTION_ADD, nextHlc(cur()), {{"questionId", qaku::toHex(r.data(),6)}, {"content", content}}), true); return snapshot();
 }
 std::string QakuCoreImpl::editQuestion(std::string questionId, std::string content) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    { const std::string g = guestPhaseGuard(); if (!g.empty()) return g; }
     pushEvent(cur(), mkEvent(qaku::T::QUESTION_EDIT, nextHlc(cur()), {{"questionId", questionId}, {"content", content}}), true); return snapshot();
 }
 std::string QakuCoreImpl::deleteQuestion(std::string questionId) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    { const std::string g = guestPhaseGuard(); if (!g.empty()) return g; }
     pushEvent(cur(), mkEvent(qaku::T::QUESTION_DELETE, nextHlc(cur()), {{"questionId", questionId}}), true); return snapshot();
 }
 std::string QakuCoreImpl::upvoteQuestion(std::string questionId, std::string up) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    { const std::string g = guestPhaseGuard(); if (!g.empty()) return g; }
     pushEvent(cur(), mkEvent(qaku::T::UPVOTE, nextHlc(cur()), {{"targetType","question"},{"targetId", questionId},{"up", argTrue(up)},{"voter", m_myAddress}}), true); return snapshot();
 }
 std::string QakuCoreImpl::upvoteAnswer(std::string answerId, std::string up) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    { const std::string g = guestPhaseGuard(); if (!g.empty()) return g; }
     pushEvent(cur(), mkEvent(qaku::T::UPVOTE, nextHlc(cur()), {{"targetType","answer"},{"targetId", answerId},{"up", argTrue(up)},{"voter", m_myAddress}}), true); return snapshot();
 }
 
@@ -1256,6 +1263,7 @@ std::string QakuCoreImpl::deletePoll(std::string pollId) {
 }
 std::string QakuCoreImpl::votePoll(std::string pollId, std::string optionId) {
     std::lock_guard<std::recursive_mutex> lk(m_mtx);
+    { const std::string g = guestPhaseGuard(); if (!g.empty()) return g; }
     pushEvent(cur(), mkEvent(qaku::T::POLL_VOTE, nextHlc(cur()), {{"pollId", pollId}, {"optionId", optionId}, {"voter", m_myAddress}}), true); return snapshot();
 }
 

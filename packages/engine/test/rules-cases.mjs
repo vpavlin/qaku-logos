@@ -188,4 +188,34 @@ export const cases = [
       E("e-s1", "session.config", 2, "S", { closesAt: 1800003600000 }),
     ],
   },
+  {
+    name: "closed room: a non-admin's question/upvote while closed is dropped; an admin's isn't; reopening accepts again",
+    events: [
+      create(),
+      E("e-q1", "question.add", 10, "A", { questionId: "q1", content: "before close" }),
+      E("e-off", "session.config", 20, "S", { enabled: false }),
+      E("e-q2", "question.add", 30, "A", { questionId: "q2", content: "after close" }),          // dropped
+      E("e-u1", "upvote", 31, "B", { targetType: "question", targetId: "q1", up: true }),       // dropped
+      E("e-e1", "question.edit", 32, "A", { questionId: "q1", content: "edited after close" }), // dropped
+      E("e-q3", "question.add", 33, "S", { questionId: "q3", content: "admin while closed" }),  // kept: admin
+      E("e-on", "session.config", 40, "S", { enabled: true }),
+      E("e-u2", "upvote", 50, "C", { targetType: "question", targetId: "q1", up: true }),       // kept: open again
+      E("e-q4", "question.add", 51, "B", { questionId: "q4", content: "after reopen" }),        // kept
+    ],
+  },
+  {
+    name: "scheduled room: non-admin events count only between opensAt and closesAt (judged at the event's time)",
+    events: [
+      E("e-create", "session.create", 1, "S", { sessionId: "sess", title: "Talk", description: "", opensAt: 100, closesAt: 200 }),
+      E("e-q0", "question.add", 50, "A", { questionId: "q0", content: "too early" }),            // dropped: scheduled
+      E("e-p1", "poll.create", 120, "S", { pollId: "p1", question: "Pick", options: [{ id: "o1", title: "A" }, { id: "o2", title: "B" }], active: true }),
+      E("e-q1", "question.add", 150, "A", { questionId: "q1", content: "in time" }),             // kept
+      E("e-v1", "poll.vote", 160, "B", { pollId: "p1", optionId: "o1" }),                          // kept
+      E("e-u1", "upvote", 250, "B", { targetType: "question", targetId: "q1", up: true }),       // dropped: ended
+      E("e-v2", "poll.vote", 251, "C", { pollId: "p1", optionId: "o2" }),                          // dropped: ended
+      E("e-x", "session.config", 300, "S", { closesAt: 400 }),                                    // extended: open again
+      E("e-u2", "upvote", 350, "C", { targetType: "question", targetId: "q1", up: true }),       // kept
+      E("e-u3", "upvote", 450, "D", { targetType: "question", targetId: "q1", up: true }),       // dropped: ended again
+    ],
+  },
 ];

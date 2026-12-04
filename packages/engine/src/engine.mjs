@@ -198,6 +198,42 @@ export function admitEvents(events, roomId = "") {
   return { admitted, owner, admins: [...admins], invites: pending, isSession };
 }
 
+// What a non-admin may only do while the room is OPEN: ask, edit/delete their question, upvote, vote.
+// (Answers and every other content event are admin-only already; profile.set is always fine.)
+const OPEN_ONLY_EVENTS = new Set([
+  EventType.QUESTION_ADD, EventType.QUESTION_EDIT, EventType.QUESTION_DELETE, EventType.UPVOTE, EventType.POLL_VOTE,
+]);
+
+/**
+ * Drop a non-admin's question / edit / upvote / vote made while the room was NOT open (scheduled,
+ * ended, or switched off) — judged at the event's own time against the settings in force at that
+ * point of the ordered log, so closing stops them, reopening accepts them again, and every device
+ * drops the same ones. A UI that hides the buttons is not enough: a phone with a stale view, or any
+ * other client, can still send them. Same as qaku::gateByPhase.
+ */
+export function gateByPhase(admitted, owner, admins) {
+  const staff = new Set(admins || []);
+  if (owner) staff.add(owner);
+  let s = null;
+  const out = [];
+  for (const e of admitted) {
+    const p = payloadOf(e);
+    if (e.type === EventType.SESSION_CREATE) {
+      if (!s) {
+        s = { enabled: true };
+        for (const k of ["opensAt", "closesAt"]) if (timeOk(p[k]) && p[k]) s[k] = p[k];
+      }
+    } else if (e.type === EventType.SESSION_CONFIG && s) {
+      if (typeof p.enabled === "boolean") s.enabled = p.enabled;
+      for (const k of ["opensAt", "closesAt"]) if (timeOk(p[k])) { if (p[k] === 0) delete s[k]; else s[k] = p[k]; }
+    } else if (s && OPEN_ONLY_EVENTS.has(e.type) && !staff.has(e.hlc.dev) && sessionPhase(s, e.hlc.wall) !== "open") {
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+
 /** Fold per-(target,voter) LWW upvote registers → Set<voter> of live upvoters per target. */
 function foldUpvotes(ordered) {
   // reg: targetId -> Map(voter -> {up, hlc})  (HLC-ordered fold ⇒ last write wins)
@@ -233,7 +269,7 @@ export function computeState(events, opts = {}) {
   const me = opts && typeof opts.me === "string" && opts.me ? opts.me : null;
   const roomId = opts && typeof opts.roomId === "string" ? opts.roomId : "";
   const admission = admitEvents(events, roomId);
-  const ordered = admission.admitted;
+  const ordered = gateByPhase(admission.admitted, admission.owner, admission.admins);
 
   let session = null; // {id, title, description, enabled, moderationEnabled}
   const questions = new Map(); // qid -> {..., deleted}

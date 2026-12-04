@@ -273,10 +273,10 @@ Item {
     }
 
     // ---- schedule (docs/adr/0002). Every device works the phase out from the signed settings and its
-    // own clock - the same rule as qaku::sessionPhase. `now` ticks every 30 s (a plain Timer, no
-    // animation), which is enough for "Starts 14:30" to flip to "Open". ----
+    // own clock - the same rule as qaku::sessionPhase. `now` ticks every 5 s (a plain Timer, no
+    // animation): an ended Q&A stops taking questions and upvotes within seconds, not half a minute. ----
     property double now: Date.now()
-    Timer { interval: 30000; running: true; repeat: true; onTriggered: root.now = Date.now() }
+    Timer { interval: 5000; running: true; repeat: true; onTriggered: root.now = Date.now() }
     function phaseOf(enabled, opensAt, closesAt) {
         if (enabled === false) return "closed";
         if (closesAt && root.now >= closesAt) return "ended";
@@ -1417,7 +1417,9 @@ Item {
                                         QkText { Layout.alignment: Qt.AlignHCenter; text: "▲"; color: qCard.mine ? root.qkGold : root.qkMuted; font.pixelSize: 11 }
                                         QkText { Layout.alignment: Qt.AlignHCenter; text: "" + (modelData.upvotes || 0); color: qCard.mine ? root.qkGold : root.qkText; font.pixelSize: root.fsLg; font.weight: Font.DemiBold }
                                     }
-                                    MouseArea { id: upMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    opacity: root.canAsk ? 1 : 0.5
+                                    MouseArea { id: upMa; anchors.fill: parent; hoverEnabled: true; enabled: root.canAsk
+                                        cursorShape: root.canAsk ? Qt.PointingHandCursor : Qt.ArrowCursor
                                         onClicked: root.act("upvoteQuestion", [modelData.id, qCard.mine ? "false" : "true"], "Could not upvote") }
                                 }
 
@@ -1480,6 +1482,7 @@ Item {
                                             QkText { text: "·  " + root.timeAgo(modelData.ts); color: root.qkSubtle; font.pixelSize: root.fsXs }
                                             QkLink {
                                                 text: (aRow.mineA ? "▲ " : "△ ") + (modelData.upvotes || 0)
+                                                enabled: root.canAsk
                                                 color: aRow.mineA ? root.qkGold : root.qkMuted
                                                 font.pixelSize: root.fsXs
                                                 onClicked: root.act("upvoteAnswer", [modelData.id, aRow.mineA ? "false" : "true"], "Could not upvote")
@@ -1685,7 +1688,7 @@ Item {
                                             kind: oRow.mine ? "ghost" : "secondary"
                                             text: oRow.mine ? "✓ Voted" : "Vote"
                                             implicitWidth: 88
-                                            enabled: pCard.poll.active && !oRow.mine && !root.isBusy("votePoll")
+                                            enabled: pCard.poll.active && root.canAsk && !oRow.mine && !root.isBusy("votePoll")
                                             onClicked: root.act("votePoll", [pCard.poll.id, oRow.opt.id], "Could not vote")
                                         }
                                         // option row with a result bar underneath (width ∝ tally / votes)

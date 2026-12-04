@@ -228,6 +228,42 @@ inline Admission admitEvents(const std::vector<Event>& evs, const std::string& r
     return A;
 }
 
+// Drop a non-admin's question / edit / delete / upvote / poll vote made while the room was NOT open
+// (scheduled, ended, or switched off), judged at the event's own time against the settings in force
+// at that point of the ordered log: closing stops them, reopening accepts them again, every device
+// drops the same ones. Mirror of engine.mjs gateByPhase.
+inline std::vector<Event> gateByPhase(const std::vector<Event>& admitted, const std::string& owner, const std::vector<std::string>& admins) {
+    std::set<std::string> staff(admins.begin(), admins.end());
+    if (!owner.empty()) staff.insert(owner);
+    auto openOnly = [](const std::string& t) {
+        return t == T::QUESTION_ADD || t == T::QUESTION_EDIT || t == T::QUESTION_DELETE || t == T::UPVOTE || t == T::POLL_VOTE;
+    };
+    bool have = false;
+    json s = json::object();
+    std::vector<Event> out;
+    out.reserve(admitted.size());
+    for (const auto& e : admitted) {
+        const json& p = e.payload;
+        if (e.type == T::SESSION_CREATE) {
+            if (!have) {
+                have = true;
+                s = {{"enabled", true}};
+                for (const char* k : {"opensAt", "closesAt"}) if (jtime(p, k) > 0) s[k] = jtime(p, k);
+            }
+        } else if (e.type == T::SESSION_CONFIG && have) {
+            if (p.is_object() && p.contains("enabled") && p["enabled"].is_boolean()) s["enabled"] = p["enabled"];
+            for (const char* k : {"opensAt", "closesAt"}) {
+                const long long v = jtime(p, k);
+                if (v == 0) s.erase(k); else if (v > 0) s[k] = v;
+            }
+        } else if (have && openOnly(e.type) && !staff.count(e.hlc.dev) && sessionPhase(s, e.hlc.wall) != "open") {
+            continue;
+        }
+        out.push_back(e);
+    }
+    return out;
+}
+
 // Fold the admitted log into a snapshot JSON: {session, owner, admins,
 // questions:[{id,content,author,ts,moderated,acceptedAnswerId,upvotes,upvoters,
 // answers:[...]}], polls:[{...,results,tally,votes,myVote}], counts}. Mirror of
@@ -236,7 +272,7 @@ inline Admission admitEvents(const std::vector<Event>& evs, const std::string& r
 // roomId = the room's topic hash; invite claims are bound to it (qaku ADR 0001).
 inline json computeState(const std::vector<Event>& evs, const std::string& me = std::string(), const std::string& roomId = std::string()) {
     auto adm = admitEvents(evs, roomId);
-    const auto& ordered = adm.admitted;
+    const auto ordered = gateByPhase(adm.admitted, adm.owner, adm.admins);
 
     struct QV { std::string id, evId, content, author; long long ts=0; bool moderated=false; std::string accepted; bool deleted=false; };
     struct AV { std::string id, evId, questionId, content, author; long long ts=0; bool accepted=false; bool deleted=false; };

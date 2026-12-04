@@ -271,6 +271,8 @@ function AppInner() {
   const nameOf = (a: string) => names[a] || shortAddr(a);
   const me = sessions.addressIn(openHash);              // our author address in THIS room (docs/adr/0001)
   const admin = (st.admins || []).indexOf(me) >= 0;
+  // Guests can upvote and vote only while the Q&A is open (the fold drops anything else anyway).
+  const canAct = admin || sessions.phase(openHash!) === "open";
   const answeredOf = (x: any) => (x.answers && x.answers.length > 0) || !!x.acceptedAnswerId;
   const visibleQ = allQ.filter((x: any) => !x.moderated);
   const filteredQ = filterBy === "unanswered" ? visibleQ.filter((x: any) => !answeredOf(x))
@@ -286,7 +288,7 @@ function AppInner() {
   const title = (st.session && st.session.title) || sessions.metaTitle(openHash) || "Q&A";
   const renderQ = (qq: any) => (
     <View key={qq.id} style={[s.qCard, qq.acceptedAnswerId && { borderColor: C.accent }, qq.moderated && { opacity: 0.55 }]}>
-      <TouchableOpacity style={s.upvote} onPress={() => sessions.upvote(openHash!, qq.id).catch(() => {})}>
+      <TouchableOpacity style={[s.upvote, !canAct && { opacity: 0.45 }]} disabled={!canAct} onPress={() => sessions.upvote(openHash!, qq.id).catch(() => {})}>
         <Text style={s.upvoteArrow}>▲</Text><Text style={s.upvoteN}>{qq.upvotes || 0}</Text>
       </TouchableOpacity>
       <View style={{ flex: 1 }}>
@@ -306,7 +308,7 @@ function AppInner() {
           const acc = qq.acceptedAnswerId === a.id;   // single source of truth (one accepted answer)
           return (
           <View key={a.id} style={s.answer}>
-            <TouchableOpacity style={s.ansUpvote} onPress={() => sessions.upvote(openHash!, a.id).catch(() => {})}>
+            <TouchableOpacity style={[s.ansUpvote, !canAct && { opacity: 0.45 }]} disabled={!canAct} onPress={() => sessions.upvote(openHash!, a.id).catch(() => {})}>
               <Text style={s.ansUpvoteArrow}>▲</Text><Text style={s.ansUpvoteN}>{a.upvotes || 0}</Text>
             </TouchableOpacity>
             <View style={{ flex: 1 }}>
@@ -370,7 +372,7 @@ function AppInner() {
           const lead = showResults && n > 0 && n === max;
           const mine = p.myVote === o.id;
           return (
-            <TouchableOpacity key={o.id} disabled={!p.active} activeOpacity={0.7} style={[s.pollOpt, mine && s.pollOptMine]} onPress={() => sessions.votePoll(openHash!, p.id, o.id).catch(() => {})}>
+            <TouchableOpacity key={o.id} disabled={!p.active || !canAct} activeOpacity={0.7} style={[s.pollOpt, mine && s.pollOptMine]} onPress={() => sessions.votePoll(openHash!, p.id, o.id).catch(() => {})}>
               {showResults ? <View style={[s.pollBar, { width: `${pct}%` }, lead && s.pollBarLead]} /> : null}
               <Text style={[s.pollOptT, lead && { color: C.primary, fontWeight: "800" }]} numberOfLines={2}>{mine ? "✓ " : ""}{o.title || "(untitled)"}</Text>
               {showResults ? <Text style={s.pollOptN}>{n} · {pct}%</Text> : null}
